@@ -13,7 +13,7 @@
         ("f" filter-list (and (not filter-maxed) cwd-virtual) "filter")
         ("W" cursor-top) ("S" cursor-bottom) ("Ctrl-a" select-all)
         ("E" start-edit "Edit full")
-        ("@" toggle-vfs-root "vfs")
+        ("@" toggle-vfs-root "Menu")
         ("~" (navigate-to "~"))
         ("," cycle-function-panel "panel") ("." toggle-dotfiles) ("v" cycle-list-layout)
         ;; Confirming a file-search query lands its matches straight in this
@@ -21,7 +21,7 @@
         ;; key above already works on them. Esc steps back one filter level
         ;; while one is active (has-filter beats the unconditioned binding
         ;; below by specificity), else clears the selection as always.
-        ("Esc" clear-filter has-filter)
+        ("Esc" clear-filter (and has-filter (not cmdop-active)))
         ("Esc" clear-selection) ("r" refresh)
         ("Backspace" delete-selected) ("Delete" delete-selected "delete") ("?" key-list "help")
         ("Tab" focus-next-panel) ("Shift-Tab" focus-prev-panel) ("q" quit "quit") ("Q" quit-cd) ("Ctrl-c" quit)))
@@ -30,17 +30,17 @@
         ;; panel moves the file cursor and (via intent_focus) returns focus there.
         ("w" cursor-up "cursor") ("a" cursor-left "cursor") ("s" cursor-down "cursor") ("d" cursor-right "cursor")
         ("?" key-list "help")
-        ("j" scroll-down sublayout-content "scroll") ("Down" scroll-down sublayout-content)
-        ("k" scroll-up sublayout-content "scroll")   ("Up" scroll-up sublayout-content)
-        ("h" func-left sublayout-content "◂▸")   ("Left" func-left sublayout-content)
-        ("l" func-right sublayout-content "◂▸")  ("Right" func-right sublayout-content)
-        ("g" scroll-top sublayout-content "top/bottom")  ("G" scroll-bottom sublayout-content "top/bottom")
-        ("n" toggle-line-numbers sublayout-content "line#")
-        ("Enter" open sublayout-content "open")
+        ("j" scroll-down panel-content "scroll") ("Down" scroll-down panel-content)
+        ("k" scroll-up panel-content "scroll")   ("Up" scroll-up panel-content)
+        ("h" func-left panel-content "◂▸")   ("Left" func-left panel-content)
+        ("l" func-right panel-content "◂▸")  ("Right" func-right panel-content)
+        ("g" scroll-top panel-content "top/bottom")  ("G" scroll-bottom panel-content "top/bottom")
+        ("n" toggle-line-numbers panel-content "line#")
+        ("Enter" open panel-content "open")
         ("Enter" set-sublayout-content sublayout-exec)
         ("Ctrl-c" kill-process sublayout-exec)
-        ("," cycle-function-panel sublayout-content) ("Esc" hide-function-panel sublayout-content)
-        ("q" hide-function-panel sublayout-content "hide")))
+        ("," cycle-function-panel panel-content) ("Esc" hide-function-panel panel-content)
+        ("q" hide-function-panel panel-content "hide")))
         ;; CmdOp's builder keys are at the end of this file (gated by cmdop-active).
     (select #f (
         ("Enter" confirm "confirm/next") ("Esc" cancel "cancel") ("?" key-list select-phase-navigate "help")
@@ -91,22 +91,41 @@
         ("m" (ext "cmdop" "start-move") "move")
         ("R" (ext "cmdop" "start-rename") "rename")
         ("M" (ext "cmdop" "start-create") "create")))
-    ;; While the builder hosts the panel (cmdop-active), the function-panel keys
-    ;; drive it. wasd still target the file panel (core bindings) so the live
-    ;; sources follow the file cursor / marks.
-    (file function (
-        ("j" (ext "cmdop" "cursor-down") cmdop-active "cursor")
-        ("Down" (ext "cmdop" "cursor-down") cmdop-active)
-        ("k" (ext "cmdop" "cursor-up") cmdop-active "cursor")
-        ("Up" (ext "cmdop" "cursor-up") cmdop-active)
-        ("h" (ext "cmdop" "parent") cmdop-active "◂▸")
-        ("Left" (ext "cmdop" "parent") cmdop-active)
-        ("l" (ext "cmdop" "descend") cmdop-active "◂▸")
-        ("Right" (ext "cmdop" "descend") cmdop-active)
+;; While the builder is open (cmdop-active) its keys work from either panel,
+    ;; so they are bound in both scopes (a panel-specific binding beats a #f
+    ;; one). wasd / W / S / f stay on the file side — they choose the sources —
+    ;; and jk / hl / arrows / "/" drive the form. Enter runs the operation even
+    ;; from the file panel: the one file-panel key whose meaning changes.
+    ;; Space is by focus: select a source in the file panel, toggle an option
+    ;; in the form. doc/CMDOP.md.
+    (file file (
         ("Enter" (ext "cmdop" "confirm") cmdop-active "run")
-        ("Space" (ext "cmdop" "space") cmdop-active "mark")
-        ("/" (ext "cmdop" "filter-start") cmdop-active)
-        (";" (ext "cmdop" "section-toggle") cmdop-active)
-        ("," cycle-function-panel cmdop-active)
-        ("q" (ext "cmdop" "cancel") cmdop-active)
-        ("Esc" (ext "cmdop" "cancel") cmdop-active "cancel")))))
+        ("j" (ext "cmdop" "down") cmdop-active "choose") ("k" (ext "cmdop" "up") cmdop-active "choose")
+        ("Down" (ext "cmdop" "down") cmdop-active) ("Up" (ext "cmdop" "up") cmdop-active)
+        ("h" (ext "cmdop" "parent") (and cmdop-active cmdop-browsing) "folder")
+        ("l" (ext "cmdop" "descend") (and cmdop-active cmdop-browsing) "folder")
+        ("Left" (ext "cmdop" "parent") (and cmdop-active cmdop-browsing))
+        ("Right" (ext "cmdop" "descend") (and cmdop-active cmdop-browsing))
+        ("n" (ext "cmdop" "name") (and cmdop-active cmdop-named) "name")
+        ("e" (ext "cmdop" "edit-command") cmdop-active "command")
+        ("/" (ext "cmdop" "filter-start") (and cmdop-active cmdop-browsing) "search")
+        ("q" (ext "cmdop" "cancel") cmdop-active "cancel")
+        ("Esc" (ext "cmdop" "cancel") cmdop-active "cancel")))
+    (file function (
+        ("Enter" (ext "cmdop" "confirm") cmdop-active "run")
+        ("j" (ext "cmdop" "down") cmdop-active "choose") ("k" (ext "cmdop" "up") cmdop-active "choose")
+        ("Down" (ext "cmdop" "down") cmdop-active) ("Up" (ext "cmdop" "up") cmdop-active)
+        ("h" (ext "cmdop" "parent") (and cmdop-active cmdop-browsing) "folder")
+        ("l" (ext "cmdop" "descend") (and cmdop-active cmdop-browsing) "folder")
+        ("Left" (ext "cmdop" "parent") (and cmdop-active cmdop-browsing))
+        ("Right" (ext "cmdop" "descend") (and cmdop-active cmdop-browsing))
+        ("n" (ext "cmdop" "name") (and cmdop-active cmdop-named) "name")
+        ("e" (ext "cmdop" "edit-command") cmdop-active "command")
+        ("/" (ext "cmdop" "filter-start") (and cmdop-active cmdop-browsing) "search")
+        ("q" (ext "cmdop" "cancel") cmdop-active "cancel")
+        ("Esc" (ext "cmdop" "cancel") cmdop-active "cancel")
+        ("Space" (ext "cmdop" "space") cmdop-active "option")
+        ("W" cursor-top cmdop-active) ("S" cursor-bottom cmdop-active)
+        ("f" file-search (and cmdop-active (not filter-maxed) (not cwd-virtual)) "find")
+        ("f" filter-list (and cmdop-active (not filter-maxed) cwd-virtual) "filter")
+        ("," cycle-function-panel cmdop-active)))))

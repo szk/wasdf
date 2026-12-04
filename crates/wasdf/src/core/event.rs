@@ -71,6 +71,12 @@ pub enum Plan {
     Execute {
         argv: Vec<String>,
     },
+    /// Completes as a resolver op does (`OpDone`), so the same notice and
+    /// refresh follow.
+    RunBackground {
+        argv: Vec<String>,
+        label: String,
+    },
     Suspend {
         argv: Vec<String>,
     },
@@ -237,9 +243,15 @@ pub struct ExecOutput {
 /// The single AsyncResult payload union.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
-    /// A listing. `trail` is the nav panel's ancestor columns for `path` (a
-    /// ReadDir fills it; a Search leaves it empty).
-    Entries { path: PathBuf, entries: Vec<Entry>, trail: Vec<crate::core::state::TrailColumn> },
+    /// A listing. `trail` is the nav panel's ancestor columns for `path` and
+    /// `up` its non-lexical way up (a ReadDir fills both; a Search leaves them
+    /// empty).
+    Entries {
+        path: PathBuf,
+        entries: Vec<Entry>,
+        trail: Vec<crate::core::state::TrailColumn>,
+        up: Option<(PathBuf, PathBuf)>,
+    },
     /// A content read completion: the owning extension and the path, plus the raw
     /// read result it should decode. The kernel routes this to the extension.
     Read { owner: String, path: PathBuf, result: Content },

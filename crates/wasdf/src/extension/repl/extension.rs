@@ -39,7 +39,7 @@ pub struct ReplExtension {
 fn open(seed: String) -> Vec<Intent> {
     vec![
         Intent::SetFunctionForm(Some(ID.into())),
-        Intent::BeginInput { purpose: PURPOSE.into(), seed, multiline: false },
+        Intent::BeginInput { purpose: PURPOSE.into(), seed, multiline: false, hint: "type a Scheme expression".into() },
     ]
 }
 
@@ -105,10 +105,10 @@ impl Extension for ReplExtension {
 
     fn render_form(&self, frame: &mut Frame, inner: Rect, ctx: &FunctionRenderCtx) -> Option<String> {
         let theme = ctx.theme;
-        let expr_style = Style::default().fg(theme.role(Role::Base)).add_modifier(Modifier::BOLD);
-        let ok_style = Style::default().fg(theme.role(Role::Entry));
-        let err_style = Style::default().fg(theme.role(Role::ExecFail));
-        let muted = Style::default().fg(theme.role(Role::Muted));
+        let expr_style = theme.style(Role::Base).add_modifier(Modifier::BOLD);
+        let ok_style = theme.style(Role::Entry);
+        let err_style = theme.style(Role::ExecFail);
+        let muted = theme.style(Role::Muted);
 
         let mut lines: Vec<Line> = Vec::new();
         if let Ok(h) = self.history.lock() {

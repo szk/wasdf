@@ -36,7 +36,11 @@ pub struct Binding {
 }
 
 /// The help row's lead when the store sets no `help` order (doc/HELP.md).
-const DEFAULT_HELP_ORDER: &[&str] = &["cursor", "select", "edit", "find", "move", "delete", "shell", "quit", "help"];
+const DEFAULT_HELP_ORDER: &[&str] = &[
+    "cursor", "select", "edit", "find", "move", "delete", "shell", "quit", "Menu", "help",
+    // CmdOp's row (none of these appear on the file row).
+    "run", "choose", "folder", "option", "name", "command", "cancel",
+];
 
 #[derive(Default)]
 pub struct KeymapRegistry {
@@ -374,6 +378,7 @@ mod tests {
                 accessed: None,
                 symlink_target: None,
                 activation: None,
+                opens_as: None,
             })
             .collect()
     }

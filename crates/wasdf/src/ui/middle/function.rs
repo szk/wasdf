@@ -12,10 +12,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::core::{AppState, Block, FunctionHint, Mode, PanelView, Role, SpanStyle, SubLayout, TextSpan, Theme, LINE_NUMBER_WIDTH};
-use crate::extension::{ExtensionRegistry, FunctionDraw, FunctionRenderCtx};
+use crate::extension::{ExtensionRegistry, FormScroll, FunctionDraw, FunctionRenderCtx};
 use std::sync::Arc;
 
-use crate::ui::chrome::{PanelArea, PanelFrame, ScrollInfo};
+use crate::ui::chrome::{PanelArea, PanelFrame, ScrollInfo, ScrollSpan};
 use crate::ui::content;
 use crate::ui::graphics::{self, Graphic, GraphicsConfig, Placement};
 
@@ -48,12 +48,7 @@ pub fn render_function(
             let sources = state.targets();
             let ctx = FunctionRenderCtx { width: inner.width, height: inner.height, focused, func: &state.function, sources: &sources, theme };
             if let Some(title) = ext.render_form(frame, inner, &ctx) {
-                match ext.form_scroll(&ctx) {
-                    Some((total, position)) => {
-                        push_function(panels, area, &title, focused, ScrollInfo { total, viewport: inner.height as usize, position }, mem)
-                    }
-                    None => push_unscrolled(panels, area, &title, focused, mem),
-                }
+                push_form(panels, area, &title, focused, ext.form_scroll(&ctx), ext.form_rules(&ctx), mem);
             }
             return;
         }
@@ -137,6 +132,33 @@ fn push_function(
     let mut f = area.frame().title(title).focused(focused);
     if scroll.total > scroll.viewport {
         f = f.scroll(scroll);
+    }
+    panels.push(f);
+}
+
+/// Push a hosted form's frame: its scrollbars beside their rows, and its
+/// dividers joined to the side borders. Only a whole-panel bar bounds the
+/// panel's scroll offset — a form with several areas scrolls each itself.
+fn push_form(
+    panels: &mut Vec<PanelFrame>,
+    area: PanelArea,
+    title: &str,
+    focused: bool,
+    scrolls: Vec<FormScroll>,
+    rules: Vec<u16>,
+    mem: &mut ScrollMemory,
+) {
+    mem.function_max = scrolls
+        .iter()
+        .find(|s| s.rows.is_none())
+        .map_or(0, |s| max_scroll(s.total, s.viewport));
+    mem.set_function_title(title);
+    let mut f = area.frame().title(title).focused(focused).rules(rules);
+    for s in scrolls {
+        f = f.scroll_span(ScrollSpan {
+            rows: s.rows,
+            info: ScrollInfo { total: s.total, viewport: s.viewport, position: s.position },
+        });
     }
     panels.push(f);
 }
@@ -565,6 +587,9 @@ fn render_command_summary(frame: &mut Frame, area: PanelArea, inner: Rect, state
                     CmdToken::Opts => parts.extend(opts.iter().cloned()),
                     CmdToken::Src => parts.extend(template.src.iter().map(disp)),
                     CmdToken::Paths => parts.extend(template.paths.iter().map(disp)),
+                    CmdToken::Names => parts.extend(
+                        template.paths.iter().map(|p| crate::services::resolver::relative_to(p, &state.cwd).display().to_string()),
+                    ),
                     CmdToken::Dst | CmdToken::Path => parts.push(target.clone()),
                 }
             }

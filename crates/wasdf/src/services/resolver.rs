@@ -14,6 +14,10 @@ pub enum Slot {
     Dst,
     Path,
     Paths,
+    /// The targets relative to the working directory the command runs in
+    /// (absolute when outside it) — for tools that record the path as given,
+    /// like `tar`, so an archive holds `a.txt` rather than `/home/…/a.txt`.
+    Names,
     /// Expands the request's chosen option tokens (`-r`, `-v`, …) in order.
     Opts,
 }
@@ -180,10 +184,26 @@ fn expand(template: &[ArgEl], req: &ResolverRequest, cwd: &Path) -> Result<Vec<S
                     out.push(p.to_string_lossy().into_owned());
                 }
             }
+            ArgEl::Ph(Slot::Names) => {
+                if req.paths.is_empty() {
+                    return Err("no targets".into());
+                }
+                for p in &req.paths {
+                    out.push(relative_to(p, cwd).to_string_lossy().into_owned());
+                }
+            }
             ArgEl::Ph(Slot::Opts) => out.extend(req.opts.iter().cloned()),
         }
     }
     Ok(out)
+}
+
+/// `p` relative to `cwd` when it lies inside it, else `p` as is.
+pub fn relative_to(p: &Path, cwd: &Path) -> PathBuf {
+    match p.strip_prefix(cwd) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
+        _ => p.to_path_buf(),
+    }
 }
 
 fn make_absolute(s: &str, cwd: &Path) -> PathBuf {
@@ -255,6 +275,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wasdf-resolver-test-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn names_are_relative_to_the_working_directory() {
+        let req = ResolverRequest {
+            op: "x".into(),
+            src: None,
+            dst: None,
+            path: None,
+            paths: vec![PathBuf::from("/w/a.txt"), PathBuf::from("/w/d/b"), PathBuf::from("/elsewhere/c")],
+            opts: vec![],
+            label: "x".into(),
+        };
+        let argv = expand(&[ArgEl::Ph(Slot::Names)], &req, Path::new("/w")).unwrap();
+        assert_eq!(argv, ["a.txt", "d/b", "/elsewhere/c"]);
     }
 
     #[test]

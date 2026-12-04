@@ -62,14 +62,13 @@ extension-specific side channels.
      resolve through the keymap. (A Select query and InputForm's typing kinds
      are not routed here: their keys go through the keymap, gated by phase /
      `input-form-typing`, and fall through as `RawKeyEvent` when unbound.)
-   - **Active form.** While an extension holds the function panel as an
-     *active* form (claimed with `SetFunctionForm`) and the function panel has
-     focus, a key whose binding would dispatch a file-targeting intent
-     (`Cursor*`, `Activate` — the intents that move focus to the file panel)
-     is not resolved to that intent: it goes to the form owner as an
-     extension intent `"key"` (lossless encoding), so the form keeps focus and
-     can use `wasd` itself. The form's own bindings resolve normally. A
-     *passive* form (`HostFunctionForm`) changes nothing.
+   - **Active form.** Claiming the function panel as an *active* form
+     (`SetFunctionForm`) moves focus to it; a *passive* form
+     (`HostFunctionForm`) leaves focus alone. Neither diverts keys: a form's
+     keys are ordinary bindings gated on its own predicate (CmdOp's
+     `cmdop-active`). A form whose keys must work from either panel binds them
+     in both panel scopes, since a panel-specific binding beats a
+     panel-agnostic one ([CMDOP.md](CMDOP.md), Keys).
    - **Keymap.** KeymapRegistry resolves (mode, focused panel, key) to an
      Intent. Scopes match by longest mode-id prefix, then panel scope, then
      layer priority (Core < Extension < User); `:when` conditions are
@@ -116,12 +115,12 @@ Extension intents travel as data ([EXTENSION.md](EXTENSION.md)).
 | Function cursor | FuncUp, FuncDown, FuncLeft, FuncRight | Operate the function panel from the file panel (scroll / h-scroll) |
 | Selection | ToggleSelect, SelectAll, ClearSelection | Selection is a path set ([UI.md](UI.md)) |
 | Filter | ClearFilter, FilterListing, SelectRefine | Shallow filtering and the filter stack ([UI.md](UI.md)). FilterListing / SelectRefine carry no data; the reducer ranks the pool it already holds, synchronously |
-| External commands | RunResolver, Open, Edit, Execute | RunResolver carries a `ResolverRequest` (op + targets + dst/path + opts) |
+| External commands | RunResolver, Open, Edit, Execute, RunBackground | RunResolver carries a `ResolverRequest` (op + targets + dst/path + opts). RunBackground runs a ready argv (a command line the user edited in a builder) the way a resolver op runs: in the background, reported by a notice |
 | Initiators | DeleteSelected, StartEdit | Expanded by the reducer into the operations above |
 | Mode | PushMode, PopMode | Mode stack transitions |
-| Function panel | SetSubLayout, CycleFunctionPanel, HideFunctionPanel, ShowFunctionContent, UpdateFunctionView, LoadContent, LoadSearch, SetFunctionForm, HostFunctionForm, BeginInput | View state, not modes. `ShowFunctionContent{owner}` makes `owner` the content owner and shows the panel — it carries no content; the panel then pulls the owner's `view()`. LoadContent issues the owner-addressed `Plan::Read`; LoadSearch is its deep-search sibling (an owner-addressed `Plan::Search` completing through `accept_content`). SetFunctionForm claims/releases the panel as an *active* form (moves focus to it; see Active form under key routing); HostFunctionForm claims it as a *passive* form (focus untouched, no key diversion). BeginInput opens a function-panel text input tagged with a purpose; submit/cancel return to the form owner as `input-submit` / `input-cancel` |
+| Function panel | SetSubLayout, CycleFunctionPanel, HideFunctionPanel, ShowFunctionContent, UpdateFunctionView, LoadContent, LoadSearch, SetFunctionForm, HostFunctionForm, BeginInput | View state, not modes. `ShowFunctionContent{owner}` makes `owner` the content owner and shows the panel — it carries no content; the panel then pulls the owner's `view()`. LoadContent issues the owner-addressed `Plan::Read`; LoadSearch is its deep-search sibling (an owner-addressed `Plan::Search` completing through `accept_content`). SetFunctionForm claims/releases the panel as an *active* form (moves focus to it; see Active form under key routing); HostFunctionForm claims it as a *passive* form (focus untouched). BeginInput opens a function-panel text input tagged with a purpose and a `hint` (what it is for — the help row shows it, with Enter / Esc, while the input holds the keys); submit/cancel return to the form owner as `input-submit` / `input-cancel` |
 | Scroll | ScrollUp, ScrollDown, ScrollTop, ScrollBottom, PageUp, PageDown, SetScroll | Function-panel vertical scroll |
-| Content search | FunctionSearchStart, FunctionSearchSubmit, FunctionSearchNext, FunctionSearchPrev, FunctionSearchCancel, SetSearchMatches, ResetContentView | Less-style search; the owning extension computes matches in **logical coordinates** (block index, byte range within the block's text), core stores them (so `:when` can gate `n`/`p`) and maps them to panel rows at layout |
+| Content search | FunctionSearchStart, FunctionSearchSubmit, FunctionSearchNext, FunctionSearchPrev, FunctionSearchCancel, SetSearchMatches, ResetContentView | Incremental less-style search (each query edit re-asks the owner; submit only closes the input); the owning extension computes matches in **logical coordinates** (block index, byte range within the block's text), core stores them (so `:when` can gate `n`/`p`) and maps them to panel rows at layout |
 | Dialog | Confirm, Cancel | Phase-interpreted in Select; allow / deny in Policy; pop + re-inject in InputForm |
 | InputForm rows | AddItem, RemoveItem | The `List` kind's row add/remove |
 | Text | RawKeyEvent | Unbound keys into the active text input ([UI.md](UI.md), Line editing) |
@@ -176,7 +175,9 @@ nothing, and takes no lock that a worker can hold for longer than a copy.
   expiry, and the status readout's refresh (its clock), due every
   `prop.refresh-ms` (default 1000; at most once per that interval). Owners of
   out-of-band sources (Monitor, a PTY reader thread) wake it with
-  `AppEvent::Tick`. The input thread emits no idle ticks.
+  `AppEvent::Tick`. The input thread emits no idle ticks. Each pass's tick
+  also re-issues the file panel's `ReadDir` once a second (skipped while a
+  filter is committed), so the listing follows changes made outside wasdf.
 - **Derived values are cached by generation.** Render options derived from the
   OptionStore are rebuilt only when its generation changes; the theme is an
   `Arc<Theme>` clone from ThemeCell.
@@ -213,10 +214,11 @@ extension content is loaded by the generic Read plan.
 
 | Plan | Representative intents | purpose | Execution | payload |
 |------|------------------------|---------|-----------|---------|
-| ReadDir | NavigateTo, CursorRight/Left on a directory, Refresh, ToggleDotFiles | refresh | list a directory — or revalidate a filtered view — and compute the nav trail | Listing |
+| ReadDir | NavigateTo, CursorRight/Left on a directory (or a file that opens as one), Refresh, ToggleDotFiles | refresh | list a directory — or revalidate a filtered view — and compute the nav trail | Listing |
 | Search | file-search; an owner-addressed deep search (LoadSearch) | search | walk + two-stage affinity re-rank | Ranked |
 | Read | LoadContent | content | one bounded byte chunk from an offset (files) or the entries (directories) | Read (owner + path + Content) |
 | ResolveAndRun | RunResolver, Open, extension resolver plans | resolver | Background: detached process, completion notification only | OpDone |
+| RunBackground | RunBackground | resolver | Background, with no resolution step: the argv runs as given | OpDone |
 | Execute | Execute | execute | Captured: stdout streamed line by line into the Exec frame | Exec |
 | Suspend | Edit | execute | Suspended: leave the alternate screen, run the child in the foreground, restore | OpDone |
 | EvalScheme | Eval (the `repl` extension's `@/repl`), Configure | scheme | evaluate one expression — or one rendered store write — in the resident Scheme session | Scheme (owner, printed result or error, change set) |
@@ -237,12 +239,24 @@ execution forms. Only Execute shows output in the function panel.
   are the survivors with fresh metadata, in the same order.
 - Either way the worker also stats the selected paths not in the result;
   `gone` lists the selected paths that no longer exist.
+- **Files that open as directories.** For every file of a real listing the
+  worker asks the Vfs `open_as_dir(file)` (by name only — no I/O) and records
+  the answer in `Entry.opens_as`. Entering such an entry (Activate, the Rows
+  right wall) enters that virtual directory; everything else — selection,
+  copy, delete — still treats it as the file it is. Core never knows what
+  kind of file it is (an archive, for the `archive` extension).
+- **The way up.** A virtual listing also carries `up` — the provider's
+  `up(path)`, when leaving `path` upward does not go to its lexical parent —
+  as `(directory, entry to land on)` (an archive's top leads back to the
+  real directory holding it, with the cursor on the archive). The left wall
+  follows `AppState.up` when set.
 
 `cwd` changes only when a Listing lands: while a navigation is in flight the
 panel keeps showing the previous directory, and the reducer accepts a Listing
 only for the request it last issued (`AppState.pending_listing`). A failed
 directory read (the path does not exist, permission denied) is reported in the
-notice area and the reducer navigates to `env.home` instead.
+notice area, and the directory is not entered: the reducer puts back the
+directory it came from (`AppState.came_from`).
 
 
 
@@ -261,7 +275,12 @@ flag is checked inside the walk and the ranking loops, so a superseded search
 stops early.
 
 **Read.** Content-agnostic: the worker reads one bounded chunk and returns it
-undecoded. The owning extension decodes on the main thread in `accept_content`
+undecoded. A real file that a Vfs provider opens as a directory reads as that
+directory's listing (`Content::Dir`); when the provider cannot list it, the
+provider's reason is returned as the content — a one-line text the panel
+shows for as long as the cursor stays (`archive-protocol: bsdtar not
+available`), not a notice. A virtual path the provider answers with
+`NotADirectory` (an archive member) reads as empty. The owning extension decodes on the main thread in `accept_content`
 and pages further chunks itself by re-issuing LoadContent with the next offset
 ([EXTENSION.md](EXTENSION.md)).
 
@@ -333,7 +352,7 @@ Entries are declared in Scheme ([SCHEME.md](SCHEME.md)): a key, a **confirm**
 policy, optional declared **options** (token + label), and an ordered list of
 candidates. A candidate is a kind — uutils, native, native-macos,
 native-linux — plus argv elements that are literal strings or the placeholder
-symbols src, dst, path, paths, opts. The chain merges embedded defaults, then
+symbols src, dst, path, paths, names, opts (`names`: the targets relative to the working directory, for tools that record the path as given, like tar). The chain merges embedded defaults, then
 extension entries; later entries win. `config.scm` has no resolver form.
 
 **Option extraction.** Besides the declared options, the chain extracts options
@@ -381,7 +400,7 @@ Embedded defaults, then extensions. Raw Execute (an arbitrary argv) does not
 go through the resolver; it is reachable only from user configuration — a
 `bind!` or a `command!` (a user palette command) whose intent is `Execute` — and
 from the built-in command builder, where the user edits the command line
-(CmdOp).
+(CmdOp, which runs it as RunBackground).
 
 ## State Ownership
 

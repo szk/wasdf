@@ -35,12 +35,12 @@ pub fn render_bottom(
 
     let bar = theme.style(Role::Help);
     let key = theme.style(Role::HelpKey);
+    let gap = theme.style(Role::HelpGap);
 
     let mut spans: Vec<Span> = Vec::new();
-    spans.push(Span::styled(" ", bar)); // left pad
     for (i, (k, label)) in hints.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled("  ", bar));
+            spans.push(Span::styled(" ", gap));
         }
         if k.is_empty() {
             // Instructional text with no trigger key.
@@ -51,7 +51,7 @@ pub fn render_bottom(
             spans.push(Span::styled(rest, bar));
         } else {
             // Otherwise show the key chip, then the label.
-            spans.push(Span::styled(chip_name(k).to_string(), key));
+            spans.push(Span::styled(key_label(k).to_string(), key));
             spans.push(Span::styled(" ", bar));
             spans.push(Span::styled(label.clone(), bar));
         }
@@ -65,16 +65,19 @@ pub fn render_bottom(
 /// (case-insensitively: `f`/`find`, `Del`/`delete`), split `label` into the
 /// key part — written as the key — and the rest; otherwise `None`.
 fn key_leads_label(key: &str, label: &str) -> Option<(String, String)> {
-    let key = chip_name(key);
+    let key = key_label(key);
     let n = key.len();
     let head = label.get(..n)?;
     head.eq_ignore_ascii_case(key).then(|| (key.to_string(), label[n..].to_string()))
 }
 
-/// How the help row spells a key: `Del` for Delete, so it can lead `delete`.
-fn chip_name(key: &str) -> &str {
+/// How the help row and the key list spell a key: the long names of the
+/// common keys shortened (`DEL` still leads `delete`).
+pub fn key_label(key: &str) -> &str {
     match key {
-        "Delete" => "Del",
+        "Space" => "SPC",
+        "Delete" => "DEL",
+        "Backspace" => "BS",
         other => other,
     }
 }
@@ -87,6 +90,15 @@ fn hints_for(state: &AppState, keymap: &KeymapRegistry, conds: &Conditions) -> V
     // suppressed because nothing else is reachable.
     if let Some(cap) = &state.input_capture {
         return capture_hints(cap, state, keymap, conds);
+    }
+    // A function-panel input takes every key but Enter / Esc, so the keymap
+    // row would promise keys that only type: say what the input is for and
+    // how it ends instead.
+    if let Some(input) = &state.function.input {
+        let enter = if input.multiline { "new line (on a blank line: done)" } else { "done" };
+        let mut hints = vec![(String::new(), input.hint.clone()), ("Enter".into(), enter.into()), ("Esc".into(), "cancel".into())];
+        hints.retain(|(k, label)| !(k.is_empty() && label.is_empty()));
+        return hints;
     }
     let mut hints: Vec<Hint> = Vec::new();
     if let Some(text) = input_hint(state) {
@@ -194,6 +206,22 @@ mod tests {
         s.input_capture = Some(capture(Vec::new()));
         let hints = hints_for(&s, &keymap(), &Conditions::default());
         assert_eq!(hints, vec![("Ctrl-b".to_string(), "release".to_string())]);
+    }
+
+    /// The row starts at its left edge, and the single cell between two
+    /// entries wears `help-gap`.
+    #[test]
+    fn the_row_starts_flush_left_with_one_help_gap_cell_between_entries() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut theme = Theme::default();
+        theme.set_bg(Role::HelpGap, ratatui::style::Color::Magenta);
+        let mut term = Terminal::new(TestBackend::new(30, 1)).unwrap();
+        term.draw(|f| render_bottom(f, f.area(), &state(), &keymap(), &Conditions::default(), &theme)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let row: String = (0..16).map(|x| buf[(x, 0)].symbol().to_string()).collect();
+        assert_eq!(row, "wasd cursor quit");
+        assert_eq!(buf[(11, 0)].bg, ratatui::style::Color::Magenta, "the gap");
+        assert_ne!(buf[(4, 0)].bg, ratatui::style::Color::Magenta, "a space inside an entry is not a gap");
     }
 
 }

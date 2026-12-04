@@ -4,16 +4,16 @@ pub mod registry;
 
 pub use registry::{NamedTheme, RoleStyle, ThemeRegistry};
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard};
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Bar, BarChart, BarGroup, Paragraph};
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::core::{
@@ -21,7 +21,7 @@ use crate::core::{
     OptionValue, Role, KEY_ITEM,
 };
 use crate::extension::settings::SettingsNode;
-use crate::extension::{Extension, FunctionRenderCtx};
+use crate::extension::{Extension, FormScroll, FunctionRenderCtx};
 use crate::script::condition::Conditions;
 use crate::vfs::vfs_root;
 
@@ -81,8 +81,8 @@ impl ThemeState {
 /// in the function panel via `Intent::HostFunctionForm` (passive — the file
 /// panel keeps focus), not a `Mode::InputForm` popup: nothing here round-trips
 /// through `KEY_ITEM`, since the state is entirely local to this extension.
-/// Cursor-follow: landing the file cursor on a custom theme's role entry opens
-/// this automatically (`on_cursor_changed`); every hjkl edit writes straight
+/// Cursor-follow: landing the file cursor on a theme's role entry opens
+/// this automatically (read-only for a preset) (`on_cursor_changed`); every hjkl edit writes straight
 /// through — there is no confirm/cancel step, and no buffered value that could
 /// diverge from what's on screen. Edits a role's fg, bg, and its three style
 /// modifiers together — one leaf, one panel — instead of separate settings
@@ -103,6 +103,8 @@ struct ColorEdit {
     /// full layout (FG nil, then fg R/G/B, then the 3 modifiers, then BG nil,
     /// then bg R/G/B) — top-to-bottom, matching `render_color_form`.
     channel: usize,
+    /// A preset: shown and walked like any theme, but never written.
+    read_only: bool,
 }
 
 /// `ColorEdit::channel` layout, top-to-bottom as drawn: the FG nil toggle
@@ -120,14 +122,51 @@ const MAX_CHANNEL: usize = BG_CHANNEL_BASE + 2; // 10
 /// The raw preset scheme source (include_str! at compile time).
 pub const PRESETS_SCHEME: &str = include_str!("theme/presets.scm");
 
-/// Extract `(theme_name, role_tok)` from a cursor path exactly two segments
-/// below `@/settings/Display/Themes` — the shape `ThemeNode::list` gives every
-/// per-role leaf. `None` for any other path (a shallower/deeper listing leaf,
-/// or a path outside the Themes subtree entirely) — the cursor-follow gate in
+/// The theme screen: `@/settings/Extensions/theme`. The themes are listed
+/// on it directly, beside its Priority and About.
+fn themes_base() -> std::path::PathBuf {
+    vfs_root().join("settings").join("Extensions").join(ID)
+}
+
+/// The directory a theme is listed under: its name
+/// lowercased, every run of anything but letters and digits one `-`.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// The theme whose directory is `slug`.
+fn name_of_slug(reg: &ThemeRegistry, slug_seg: &str) -> Option<String> {
+    reg.names().into_iter().find(|n| slug(n) == slug_seg)
+}
+
+/// Why `name` cannot be a new theme's name (renaming `except`), as a notice:
+/// every theme is listed under its slug, so two themes may not share one,
+/// and a name with no letters or digits has none.
+fn name_clash(reg: &ThemeRegistry, name: &str, except: Option<&str>) -> Option<Intent> {
+    let s = slug(name);
+    if s.is_empty() {
+        return Some(Intent::Notify(format!("theme: \"{name}\" needs a letter or digit")));
+    }
+    let other = reg.names().into_iter().find(|n| Some(n.as_str()) != except && slug(n) == s)?;
+    Some(Intent::Notify(format!("theme: \"{name}\" would be listed as {s}, like \"{other}\"")))
+}
+
+
+/// Extract `(theme slug, role_tok)` from a cursor path exactly two segments
+/// below the theme screen — the shape `ThemeNode::list` gives every per-role
+/// leaf. `None` for any other path (a shallower/deeper leaf, or a path
+/// outside the screen) — the cursor-follow gate in
 /// `on_cursor_changed`.
 fn theme_role_from_path(path: Option<&Path>) -> Option<(String, String)> {
-    let base = vfs_root().join("settings").join("Display").join("Themes");
-    let rel = path?.strip_prefix(&base).ok()?;
+    let rel = path?.strip_prefix(themes_base()).ok()?;
     let mut comps = rel.components();
     let theme = comps.next()?.as_os_str().to_str()?.to_string();
     let role = comps.next()?.as_os_str().to_str()?.to_string();
@@ -137,135 +176,166 @@ fn theme_role_from_path(path: Option<&Path>) -> Option<(String, String)> {
     Some((theme, role))
 }
 
+/// What Enter does on a theme directory's action leaf, or `None` for any
+/// other leaf (a role).
+fn action_text(leaf: &str, name: &str) -> Option<String> {
+    Some(match leaf {
+        "set-active" => format!("Make \"{name}\" the active theme."),
+        "duplicate" => format!("Copy \"{name}\" into a new custom theme.\nAsks for the new theme's name."),
+        PRESET_LEAF => format!(
+            "\"{name}\" is a built-in preset and cannot be edited.\nDuplicate it into a custom theme to edit; asks for the new theme's name."
+        ),
+        "rename" => format!("Rename \"{name}\".\nAsks for the new name."),
+        "delete" => format!("Delete \"{name}\".\nAsks to confirm."),
+        _ => return None,
+    })
+}
+
+/// The leaf heading a preset's directory; Enter duplicates the preset.
+const PRESET_LEAF: &str = "(preset)";
+
 // ── ThemeNode ─────────────────────────────────────────────────────────────────
 
-/// Serves the `@/settings/Display/Themes` subtree via the `SettingsNode` graft.
+/// Serves the themes on the theme screen (`@/settings/Extensions/theme`) via
+/// a `SettingsNode` merged into it: one directory per theme, by slug, the
+/// active one marked `*`.
 struct ThemeNode {
     state: Arc<ThemeState>,
 }
 
 impl SettingsNode for ThemeNode {
     fn anchor(&self) -> (&str, &str) {
-        ("Display", "Themes")
+        (ID, "")
+    }
+
+    /// The active theme is chosen inside a theme directory (`Set active`) and
+    /// the custom themes are the directories, so neither option is a plain leaf.
+    fn owns_key(&self, key: &str) -> bool {
+        key == "theme.active" || key == "theme.custom"
     }
 
     fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
         let reg = self.state.read().ok_or_else(|| io::Error::other("theme registry lock poisoned"))?;
+        let base = themes_base();
+        let rel: Vec<String> = path
+            .strip_prefix(&base)
+            .map(|r| r.components().filter_map(|c| c.as_os_str().to_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let active = reg.active().to_string();
 
-        let depth = path.components().count();
-        // @/settings/Display/Themes → depth 4
-        // @/settings/Display/Themes/<name> → depth 5
-        let base = vfs_root().join("settings").join("Display").join("Themes");
-
-        if depth <= 4 {
-            // Root of Themes: one dir entry per theme, then `+ New theme…`.
-            let active = reg.active().to_string();
-            let mut entries: Vec<Entry> = reg.names().into_iter().map(|name| {
-                let nt = reg.get(&name).unwrap();
-                let kind = if nt.preset { "preset" } else { "custom" };
-                let badge = if name == active { format!("{name} {} ({kind})", crate::ui::chrome::CHECK_MARK) } else { format!("{name} ({kind})") };
-                Entry::virtual_dir(base.join(&name), badge)
-            }).collect();
-            let mut new_leaf = Entry::virtual_leaf(base.join("+ New theme…"), "+ New theme…".into());
-            new_leaf.activation = Some(ExtensionIntent {
-                extension: "theme".into(),
-                intent: "new".into(),
-                data: ExtensionValue::Nil,
-            });
-            entries.push(new_leaf);
-            Ok(entries)
-        } else {
-            // Theme dir: get the theme name from component 4.
-            let theme_name = path.components().nth(4)
-                .and_then(|c| if let std::path::Component::Normal(s) = c { s.to_str() } else { None })
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing theme name in path"))?;
-
-            let nt = reg.get(theme_name).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("theme '{theme_name}' not found"))
-            })?;
-            let is_preset = nt.preset;
-            let active = reg.active().to_string();
-            let resolved = reg.resolve(theme_name);
-            let theme_base = base.join(theme_name);
-            let mut entries: Vec<Entry> = Vec::new();
-
-            // "Set active" leaf (omit if already active).
-            if theme_name != active {
-                let mut e = Entry::virtual_leaf(theme_base.join("set-active"), "Set active".into());
-                e.activation = Some(ExtensionIntent {
+        match rel.as_slice() {
+            [] => {
+                // One directory per theme, then `+ New theme…`.
+                let mut entries: Vec<Entry> = reg
+                    .names()
+                    .into_iter()
+                    .filter_map(|name| {
+                        let kind = if reg.get(&name)?.preset { "preset" } else { "custom" };
+                        let s = slug(&name);
+                        let mark = if name == active { format!(" {}", crate::ui::chrome::CHECK_MARK) } else { String::new() };
+                        Some(Entry::virtual_dir(base.join(&s), format!("{s}{mark} ({kind})")))
+                    })
+                    .collect();
+                let mut new_leaf = Entry::virtual_leaf(base.join("+ New theme…"), "+ New theme…".into());
+                new_leaf.activation = Some(ExtensionIntent {
                     extension: "theme".into(),
-                    intent: "set-active".into(),
-                    data: ExtensionValue::String(theme_name.to_string()),
+                    intent: "new".into(),
+                    data: ExtensionValue::Nil,
                 });
-                entries.push(e);
+                entries.push(new_leaf);
+                Ok(entries)
             }
+            [dir] => {
+                let theme_name = name_of_slug(&reg, dir)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no theme '{dir}'")))?;
+                let theme_name = theme_name.as_str();
+                let nt = reg.get(theme_name).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("theme '{theme_name}' not found"))
+                })?;
+                let is_preset = nt.preset;
+                let resolved = reg.resolve(theme_name);
+                let theme_base = base.join(dir);
+                let mut entries: Vec<Entry> = Vec::new();
 
-            // One leaf per role showing the current color.
-            if is_preset {
-                let mut header = Entry::virtual_leaf(theme_base.join("(preset)"), "preset — duplicate to edit".into());
-                header.activation = Some(ExtensionIntent {
+                // "Set active" leaf (omit if already active).
+                if theme_name != active {
+                    let mut e = Entry::virtual_leaf(theme_base.join("set-active"), "Set active".into());
+                    e.activation = Some(ExtensionIntent {
+                        extension: "theme".into(),
+                        intent: "set-active".into(),
+                        data: ExtensionValue::String(theme_name.to_string()),
+                    });
+                    entries.push(e);
+                }
+
+                // One leaf per role showing the current color.
+                if is_preset {
+                    let mut header = Entry::virtual_leaf(theme_base.join(PRESET_LEAF), "preset — duplicate to edit".into());
+                    header.activation = Some(ExtensionIntent {
+                        extension: "theme".into(),
+                        intent: "duplicate".into(),
+                        data: ExtensionValue::String(theme_name.to_string()),
+                    });
+                    entries.push(header);
+                }
+                // One leaf per role: fg, bg, and every style modifier are one
+                // setting, shown and edited together — activating it opens
+                // the RGB-in-panel editor (`render_color_form`), which carries
+                // Bold/Italic/Underline controls alongside both fg and bg R/G/B,
+                // so there is nothing left to edit as a separate leaf.
+                for role in Role::ALL {
+                    let tok = role.token();
+                    let fg = crate::core::color_token(resolved.role(*role));
+                    let bg = resolved.bg(*role);
+                    let set: Vec<&str> = [
+                        (resolved.bold(*role), "bold"),
+                        (resolved.italic(*role), "italic"),
+                        (resolved.underline(*role), "underline"),
+                    ].into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
+                    let bg_part = if bg == Color::Reset { String::new() } else { format!(" / bg:{}", crate::core::color_token(bg)) };
+                    let mods_part = if set.is_empty() { String::new() } else { format!(" ({})", set.join(", ")) };
+                    let label = format!("{tok}: {fg}{bg_part}{mods_part}");
+                    let mut e = Entry::virtual_leaf(theme_base.join(tok), label);
+                    e.activation = Some(ExtensionIntent {
+                        extension: "theme".into(),
+                        intent: if is_preset { "duplicate" } else { "edit-role" }.to_string(),
+                        data: ExtensionValue::Nil
+                            .with("theme", ExtensionValue::String(theme_name.to_string()))
+                            .with("role", ExtensionValue::String(tok.to_string())),
+                    });
+                    entries.push(e);
+                }
+
+                // Duplicate, Rename (custom only), Delete (custom only).
+                let mut dup = Entry::virtual_leaf(theme_base.join("duplicate"), "Duplicate…".into());
+                dup.activation = Some(ExtensionIntent {
                     extension: "theme".into(),
                     intent: "duplicate".into(),
                     data: ExtensionValue::String(theme_name.to_string()),
                 });
-                entries.push(header);
+                entries.push(dup);
+
+                if !is_preset {
+                    let mut rename = Entry::virtual_leaf(theme_base.join("rename"), "Rename…".into());
+                    rename.activation = Some(ExtensionIntent {
+                        extension: "theme".into(),
+                        intent: "rename".into(),
+                        data: ExtensionValue::String(theme_name.to_string()),
+                    });
+                    entries.push(rename);
+
+                    let mut del = Entry::virtual_leaf(theme_base.join("delete"), "Delete".into());
+                    del.activation = Some(ExtensionIntent {
+                        extension: "theme".into(),
+                        intent: "delete".into(),
+                        data: ExtensionValue::String(theme_name.to_string()),
+                    });
+                    entries.push(del);
+                }
+
+                Ok(entries)
             }
-            // One leaf per role: fg, bg, and every style modifier are one
-            // setting, shown and edited together — activating it opens
-            // the RGB-in-panel editor (`render_color_form`), which carries
-            // Bold/Italic/Underline controls alongside both fg and bg R/G/B,
-            // so there is nothing left to edit as a separate leaf.
-            for role in Role::ALL {
-                let tok = role.token();
-                let fg = crate::core::color_token(resolved.role(*role));
-                let bg = resolved.bg(*role);
-                let set: Vec<&str> = [
-                    (resolved.bold(*role), "bold"),
-                    (resolved.italic(*role), "italic"),
-                    (resolved.underline(*role), "underline"),
-                ].into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
-                let bg_part = if bg == Color::Reset { String::new() } else { format!(" / bg:{}", crate::core::color_token(bg)) };
-                let mods_part = if set.is_empty() { String::new() } else { format!(" ({})", set.join(", ")) };
-                let label = format!("{tok}: {fg}{bg_part}{mods_part}");
-                let mut e = Entry::virtual_leaf(theme_base.join(tok), label);
-                e.activation = Some(ExtensionIntent {
-                    extension: "theme".into(),
-                    intent: if is_preset { "duplicate" } else { "edit-role" }.to_string(),
-                    data: ExtensionValue::Nil
-                        .with("theme", ExtensionValue::String(theme_name.to_string()))
-                        .with("role", ExtensionValue::String(tok.to_string())),
-                });
-                entries.push(e);
-            }
-
-            // Duplicate, Rename (custom only), Delete (custom only).
-            let mut dup = Entry::virtual_leaf(theme_base.join("duplicate"), "Duplicate…".into());
-            dup.activation = Some(ExtensionIntent {
-                extension: "theme".into(),
-                intent: "duplicate".into(),
-                data: ExtensionValue::String(theme_name.to_string()),
-            });
-            entries.push(dup);
-
-            if !is_preset {
-                let mut rename = Entry::virtual_leaf(theme_base.join("rename"), "Rename…".into());
-                rename.activation = Some(ExtensionIntent {
-                    extension: "theme".into(),
-                    intent: "rename".into(),
-                    data: ExtensionValue::String(theme_name.to_string()),
-                });
-                entries.push(rename);
-
-                let mut del = Entry::virtual_leaf(theme_base.join("delete"), "Delete".into());
-                del.activation = Some(ExtensionIntent {
-                    extension: "theme".into(),
-                    intent: "delete".into(),
-                    data: ExtensionValue::String(theme_name.to_string()),
-                });
-                entries.push(del);
-            }
-
-            Ok(entries)
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, "no such theme entry")),
         }
     }
 }
@@ -275,6 +345,13 @@ impl SettingsNode for ThemeNode {
 pub struct ThemeExtension {
     state: Arc<ThemeState>,
     color_edit: RefCell<Option<ColorEdit>>,
+    /// What Enter does on the action leaf under the cursor, shown in the panel.
+    action: RefCell<Option<String>>,
+    /// The color editor's first shown body row, kept across frames so j/k
+    /// scroll only when the focused item would leave the view.
+    color_scroll: Cell<usize>,
+    /// `(header rows, viewport, body rows)` of the last draw, for `form_scroll`.
+    color_view: Cell<(u16, usize, usize)>,
 }
 
 impl ThemeExtension {
@@ -282,7 +359,7 @@ impl ThemeExtension {
     /// from it; the extension keeps it following the theme options.
     pub fn new(registry: Arc<RwLock<ThemeRegistry>>) -> Self {
         let state = ThemeState { registry, options: OnceLock::new(), synced: AtomicU64::new(0) };
-        ThemeExtension { state: Arc::new(state), color_edit: RefCell::new(None) }
+        ThemeExtension { state: Arc::new(state), color_edit: RefCell::new(None), action: RefCell::new(None), color_scroll: Cell::new(0), color_view: Cell::new((0, 0, 0)) }
     }
 
     /// The frame's way to the active theme: resolves through the projection,
@@ -335,7 +412,14 @@ impl Extension for ThemeExtension {
     fn register_conditions(&self, c: &mut Conditions) {
         // Gates the Color-in-panel editor's keys — reads only &AppState (the
         // generic form_owner), mirroring CmdOp's own "cmdop-active".
-        c.register("theme-color-active", Box::new(|s| s.function.form_owner.as_deref() == Some(ID)));
+        // Only on a role leaf: an action leaf's panel just says what Enter does.
+        c.register(
+            "theme-color-active",
+            Box::new(|s| {
+                s.function.form_owner.as_deref() == Some(ID)
+                    && s.cursor_path().and_then(|p| p.file_name()?.to_str().and_then(Role::from_token)).is_some()
+            }),
+        );
     }
 
     fn about(&self) -> crate::extension::About {
@@ -346,20 +430,29 @@ impl Extension for ThemeExtension {
         vec![Arc::new(ThemeNode { state: self.state.clone() })]
     }
 
-    /// Cursor-follow: the file cursor landing on a custom theme's role leaf
-    /// (`@/settings/Display/Themes/<theme>/<role>`) opens the color-in-panel
+    /// Cursor-follow: the file cursor landing on a theme's role leaf
+    /// (`@/settings/Extensions/theme/<slug>/<role>`) opens the color-in-panel
     /// editor for it automatically — no Enter, no separate "edit" step.
-    /// Landing anywhere else (a preset's role, another leaf, another
-    /// category) releases it, exactly like the content provider's own
+    /// A preset's role opens it read-only (walkable with j/k, never written).
+    /// Landing anywhere else (another leaf, another category) releases it, exactly like the content provider's own
     /// cursor-follow releases a stale preview. Passive: `HostFunctionForm`
     /// never touches focus, so the file panel keeps browsing with wasd while
     /// hjkl edits whatever role is currently under the cursor.
     fn on_cursor_changed(&self, state: &AppState) -> Vec<Intent> {
-        if let Some((theme_name, role_tok)) = theme_role_from_path(state.cursor_path().as_deref())
-            && let Some(out) = self.open_editor(&theme_name, &role_tok) {
+        if let Some((theme_slug, leaf)) = theme_role_from_path(state.cursor_path().as_deref())
+            && let Some(theme_name) = self.state.read().and_then(|r| name_of_slug(&r, &theme_slug))
+        {
+            if let Some(text) = action_text(&leaf, &theme_name) {
+                self.color_edit.borrow_mut().take();
+                *self.action.borrow_mut() = Some(text);
+                return vec![Intent::HostFunctionForm(Some(ID.into()))];
+            }
+            if let Some(out) = self.open_editor(&theme_name, &leaf) {
+                self.action.borrow_mut().take();
                 return out;
             }
-        self.release()
+        }
+        self.release(state)
     }
 
     fn handle_intent(&self, intent: &ExtensionIntent, _state: &AppState) -> Vec<Intent> {
@@ -389,7 +482,7 @@ impl Extension for ThemeExtension {
                 let name = name_raw.trim().to_string();
                 if name.is_empty() { return vec![]; }
                 let Some(reg) = self.state.read() else { return vec![]; };
-                if reg.get(&name).is_some() { return vec![]; }
+                if let Some(why) = name_clash(&reg, &name, None) { return vec![why]; }
                 let new_theme = NamedTheme::seeded(name.clone(), reg.get(reg.active()));
                 vec![
                     ThemeState::write_customs(reg.customs().chain(std::iter::once(&new_theme))),
@@ -425,7 +518,7 @@ impl Extension for ThemeExtension {
                 let new_name = new_name_raw.trim().to_string();
                 if new_name.is_empty() { return vec![]; }
                 let Some(reg) = self.state.read() else { return vec![]; };
-                if reg.get(&new_name).is_some() { return vec![]; }
+                if let Some(why) = name_clash(&reg, &new_name, None) { return vec![why]; }
                 let new_theme = NamedTheme::seeded(new_name.clone(), reg.get(&source_name));
                 vec![
                     ThemeState::write_customs(reg.customs().chain(std::iter::once(&new_theme))),
@@ -456,7 +549,7 @@ impl Extension for ThemeExtension {
                 let new_name = new_name_raw.trim().to_string();
                 if new_name.is_empty() { return vec![]; }
                 let Some(reg) = self.state.read() else { return vec![]; };
-                if reg.get(&new_name).is_some() { return vec![]; }
+                if let Some(why) = name_clash(&reg, &new_name, Some(&old_name)) { return vec![why]; }
                 let Some(old_nt) = reg.get(&old_name) else { return vec![]; };
                 if old_nt.preset { return vec![]; }
                 let renamed = NamedTheme::seeded(new_name.clone(), Some(old_nt));
@@ -469,9 +562,9 @@ impl Extension for ThemeExtension {
             }
 
             // ── Edit role fg + bg + modifiers ─────────────────────────────────
-            // Hosted in the function panel (two BarCharts — fg R/G/B, bg
-            // R/G/B — a nil toggle for each, a Bold/Italic/Underline toggle
-            // row, and a live swatch), not a Mode::InputForm popup: the RGB
+            // Hosted in the function panel (fg and bg R/G/B bars, a nil
+            // toggle for each, Bold/Italic/Underline toggles, and a live
+            // swatch), not a Mode::InputForm popup: the RGB
             // sliders can't preserve a named-ANSI color's identity, so the
             // role's current fg/bg are seeded via `color_to_rgb` and every
             // edit writes back as a literal `#rrggbb` (or `nil` when the
@@ -530,8 +623,8 @@ impl Extension for ThemeExtension {
                 if reg.active() == name {
                     out.push(ThemeState::write_active("default"));
                 }
-                // The deleted theme's directory is gone — return to the Themes root.
-                out.push(Intent::NavigateTo(vfs_root().join("settings").join("Display").join("Themes")));
+                // The deleted theme's directory is gone — return to the theme screen.
+                out.push(Intent::NavigateTo(themes_base()));
                 out
             }
 
@@ -540,7 +633,16 @@ impl Extension for ThemeExtension {
     }
 
     fn render_form(&self, frame: &mut Frame, inner: Rect, ctx: &FunctionRenderCtx) -> Option<String> {
+        if let Some(text) = self.action.borrow().as_ref() {
+            let lines: Vec<Line> = text.lines().map(|l| Line::from(l.to_string())).collect();
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).style(ctx.theme.style(Role::Base)), inner);
+            return Some("Enter".into());
+        }
         self.render_color_form(frame, inner, ctx.theme)
+    }
+
+    fn form_scroll(&self, _ctx: &FunctionRenderCtx) -> Vec<FormScroll> {
+        self.color_form_scroll()
     }
 }
 
@@ -584,10 +686,7 @@ impl ThemeExtension {
     fn open_editor(&self, theme_name: &str, role_tok: &str) -> Option<Vec<Intent>> {
         let role = Role::from_token(role_tok)?;
         let reg = self.state.read()?;
-        let nt = reg.get(theme_name)?;
-        if nt.preset {
-            return None;
-        }
+        let read_only = reg.get(theme_name)?.preset;
         let resolved = reg.resolve(theme_name);
         let (fg, bg) = (resolved.role(role), resolved.bg(role));
         *self.color_edit.borrow_mut() = Some(ColorEdit {
@@ -599,15 +698,19 @@ impl ThemeExtension {
             bg_nil: bg == Color::Reset,
             mods: [resolved.bold(role), resolved.italic(role), resolved.underline(role)],
             channel: 0,
+            read_only,
         });
         Some(vec![Intent::HostFunctionForm(Some(ID.into()))])
     }
 
     /// Close the live editor if one is open, releasing the panel. A no-op
     /// (no intents) when nothing was open, so cursor moves outside any
-    /// theme role never spam a redundant release.
-    fn release(&self) -> Vec<Intent> {
-        if self.color_edit.borrow_mut().take().is_some() {
+    /// theme role never spam a redundant release — and the panel is only
+    /// released while it is still ours: another form may have claimed it.
+    fn release(&self, state: &AppState) -> Vec<Intent> {
+        let was_action = self.action.borrow_mut().take().is_some();
+        let was_open = self.color_edit.borrow_mut().take().is_some() || was_action;
+        if was_open && state.function.form_owner.as_deref() == Some(ID) {
             vec![Intent::HostFunctionForm(None)]
         } else {
             vec![]
@@ -619,6 +722,9 @@ impl ThemeExtension {
     /// `apply_role` — every hjkl/HL press writes straight through, so the
     /// editor never buffers a value the real theme doesn't already have.
     fn step_and_apply(&self, delta: i32) -> Vec<Intent> {
+        if self.color_edit.borrow().as_ref().is_none_or(|ce| ce.read_only) {
+            return vec![];
+        }
         self.step_color(delta);
         let Some((theme_name, role_tok, fg, bg, mods)) = self.color_edit.borrow().as_ref().map(|ce| {
             let fg = if ce.fg_nil { Color::Reset } else { Color::Rgb(ce.fg_rgb.0, ce.fg_rgb.1, ce.fg_rgb.2) };
@@ -651,157 +757,100 @@ impl ThemeExtension {
         }
     }
 
-    /// Render the Color-in-panel editor: an fg BarChart (R/G/B), an "FG nil"
-    /// toggle, a bg BarChart, a "BG nil" toggle, a Bold/Italic/Underline
-    /// toggle row, and a live swatch of the role's actual resolved look,
-    /// drawn directly into the function panel's inner rect via the
-    /// `render_form` seam. Degrades gracefully in a short panel: each section
-    /// only draws if there's room, falling back to just the title.
+    /// Render the Color-in-panel editor into the function panel's inner rect:
+    /// one row per item in channel order, then a live swatch and the keys. A
+    /// preset's read-only note holds the first row; the rest scroll to keep
+    /// the focused item in view.
     fn render_color_form(&self, frame: &mut Frame, inner: Rect, theme: &crate::core::Theme) -> Option<String> {
         let ce = self.color_edit.borrow();
         let ce = ce.as_ref()?;
-        let fg_desc = if ce.fg_nil { "nil".to_string() } else { format!("#{:02x}{:02x}{:02x}", ce.fg_rgb.0, ce.fg_rgb.1, ce.fg_rgb.2) };
-        let bg_desc = if ce.bg_nil { "nil".to_string() } else { format!("#{:02x}{:02x}{:02x}", ce.bg_rgb.0, ce.bg_rgb.1, ce.bg_rgb.2) };
+        let hex = |nil: bool, (r, g, b): (u8, u8, u8)| if nil { "nil".to_string() } else { format!("#{r:02x}{g:02x}{b:02x}") };
         let set_mods: Vec<&str> = MOD_NAMES.iter().zip(ce.mods).filter(|(_, on)| *on).map(|(n, _)| *n).collect();
         let title = format!(
-            "{} — {} (fg:{fg_desc} bg:{bg_desc}{})",
-            ce.role_tok, ce.theme_name,
+            "{} — {} (fg:{} bg:{}{})",
+            ce.role_tok,
+            ce.theme_name,
+            hex(ce.fg_nil, ce.fg_rgb),
+            hex(ce.bg_nil, ce.bg_rgb),
             if set_mods.is_empty() { String::new() } else { format!(", {}", set_mods.join("+").to_lowercase()) }
         );
-        if inner.height == 0 {
-            return Some(title);
-        }
 
-        let channel_style = |i: usize, base: Color| {
-            let mut s = Style::default().fg(base);
-            if i == ce.channel {
-                s = s.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let base = theme.role(Role::Base);
+        let at = |i: usize, color: Color| {
+            let s = Style::default().fg(color);
+            if i == ce.channel { s.add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { s }
+        };
+        let toggle = |label: &str, on: bool, i: usize| {
+            Line::from(Span::styled(format!("{label:<10}[{}]", if on { "x" } else { " " }), at(i, base)))
+        };
+        // `R ████░░░░ 128`: the bar takes what the label and value leave.
+        let bar_w = (inner.width as usize).saturating_sub(6).max(1);
+        let bar = |label: &str, value: u8, i: usize, color: Color| {
+            let fill = value as usize * bar_w / 255;
+            Line::from(vec![
+                Span::styled(format!("{label} "), at(i, color)),
+                Span::styled("█".repeat(fill), Style::default().fg(color)),
+                Span::styled("░".repeat(bar_w - fill), theme.style(Role::Muted)),
+                Span::styled(format!("{value:>4}"), at(i, base)),
+            ])
+        };
+        let rgb = |(r, g, b): (u8, u8, u8), first: usize| {
+            [bar("R", r, first, Color::Red), bar("G", g, first + 1, Color::Green), bar("B", b, first + 2, Color::Blue)]
+        };
+        let color = |nil: bool, (r, g, b): (u8, u8, u8)| if nil { Color::Reset } else { Color::Rgb(r, g, b) };
+        let mut sample = Style::default().fg(color(ce.fg_nil, ce.fg_rgb)).bg(color(ce.bg_nil, ce.bg_rgb));
+        for (on, m) in ce.mods.iter().zip([Modifier::BOLD, Modifier::ITALIC, Modifier::UNDERLINED]) {
+            if *on {
+                sample = sample.add_modifier(m);
             }
-            s
-        };
-        let bar = |label: &'static str, value: u8, i: usize, base: Color| {
-            Bar::default()
-                .label(Line::from(label))
-                .value(value as u64)
-                .style(channel_style(i, base))
-                // Fixed-width (right-aligned to 3 digits, matching u8's max
-                // "255"): a shorter "12" or "20" needs less width than "127"
-                // to draw its text_value, so BarChart starts each bar's fill
-                // at a different x offset unless every value claims the same
-                // width up front.
-                .text_value(format!("{value:>3}"))
-        };
-        let rgb_chart = |rgb: (u8, u8, u8), base_channel: usize| {
-            BarChart::default()
-                .direction(Direction::Horizontal)
-                .bar_width(1)
-                .bar_gap(0)
-                .max(255)
-                .data(BarGroup::default().bars(&[
-                    bar("R", rgb.0, base_channel, Color::Red),
-                    bar("G", rgb.1, base_channel + 1, Color::Green),
-                    bar("B", rgb.2, base_channel + 2, Color::Blue),
-                ]))
-        };
-        let nil_toggle = |frame: &mut Frame, area: Rect, label: &str, on: bool, channel: usize| {
-            let text = format!("{label:<10}[{}]", if on { "x" } else { " " });
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(text, channel_style(channel, theme.role(Role::Base))))),
-                area,
-            );
-        };
-
-        // Top-to-bottom, matching the channel order above: FG nil, fg R/G/B,
-        // Bold/Italic/Underline, a blank separator, BG nil, bg R/G/B, swatch,
-        // hint. Each section only draws if there's room, falling back to just
-        // the title in a short panel.
-        let [fg_nil_row, rest] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)])
-            .areas(inner);
-        nil_toggle(frame, fg_nil_row, "FG nil", ce.fg_nil, FG_NIL_CHANNEL);
-        if rest.height == 0 {
-            return Some(title);
         }
 
-        let bars_h = 3.min(rest.height);
-        let [fg_bars, rest2] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(bars_h), Constraint::Min(0)])
-            .areas(rest);
-        frame.render_widget(rgb_chart(ce.fg_rgb, FG_CHANNEL_BASE), fg_bars);
-        if rest2.height == 0 {
-            return Some(title);
-        }
+        // Body rows in channel order, with one blank row before BG nil
+        // (`channel_row`), so the scroll can keep the focused item in view.
+        let mut body: Vec<Line> = vec![toggle("FG nil", ce.fg_nil, FG_NIL_CHANNEL)];
+        body.extend(rgb(ce.fg_rgb, FG_CHANNEL_BASE));
+        body.extend(MOD_NAMES.iter().enumerate().map(|(i, n)| toggle(n, ce.mods[i], MOD_CHANNEL_BASE + i)));
+        body.push(Line::from(""));
+        body.push(toggle("BG nil", ce.bg_nil, BG_NIL_CHANNEL));
+        body.extend(rgb(ce.bg_rgb, BG_CHANNEL_BASE));
+        body.push(Line::from(""));
+        body.push(Line::from(Span::styled(" Sample Aa ", sample)));
+        let hint = if ce.read_only { "j/k item" } else { "j/k item  h/l ±1  H/L ±10" };
+        body.push(Line::from(Span::styled(hint, theme.style(Role::Muted))));
+        let channel_row = |c: usize| if c < BG_NIL_CHANNEL { c } else { c + 1 };
 
-        let [mods_area, rest3] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(MOD_NAMES.len() as u16), Constraint::Min(0)])
-            .areas(rest2);
-        // One row per modifier (not packed onto one line) so the `[ ]`
-        // checkboxes line up in a column regardless of label length.
-        let mod_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(vec![Constraint::Length(1); MOD_NAMES.len()])
-            .split(mods_area);
-        for (i, name) in MOD_NAMES.iter().enumerate() {
-            nil_toggle(frame, mod_rows[i], name, ce.mods[i], MOD_CHANNEL_BASE + i);
+        // A preset says so on the first row, which never scrolls away.
+        let header = u16::from(ce.read_only);
+        if ce.read_only && inner.height > 0 {
+            let note = "read-only preset — Enter: duplicate to edit";
+            let style = theme.style(Role::NoticeError).add_modifier(Modifier::BOLD);
+            frame.render_widget(Paragraph::new(Span::styled(note, style)), Rect { height: 1, ..inner });
         }
-        if rest3.height == 0 {
-            return Some(title);
+        let view = Rect { y: inner.y + header.min(inner.height), height: inner.height.saturating_sub(header), ..inner };
+        let viewport = view.height as usize;
+        let row = channel_row(ce.channel);
+        let mut top = self.color_scroll.get().min(body.len().saturating_sub(viewport));
+        if row < top {
+            top = row;
+        } else if viewport > 0 && row >= top + viewport {
+            top = row + 1 - viewport;
         }
-
-        let [_gap, rest4] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)])
-            .areas(rest3);
-        if rest4.height == 0 {
-            return Some(title);
-        }
-
-        let [bg_nil_row, rest5] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)])
-            .areas(rest4);
-        nil_toggle(frame, bg_nil_row, "BG nil", ce.bg_nil, BG_NIL_CHANNEL);
-        if rest5.height == 0 {
-            return Some(title);
-        }
-
-        let bg_bars_h = 3.min(rest5.height);
-        let [bg_bars, rest6] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(bg_bars_h), Constraint::Min(0)])
-            .areas(rest5);
-        frame.render_widget(rgb_chart(ce.bg_rgb, BG_CHANNEL_BASE), bg_bars);
-        if rest6.height == 0 {
-            return Some(title);
-        }
-
-        let [swatch, rest7] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)])
-            .areas(rest6);
-        // A live sample of the role's actual resolved look, not a blank
-        // color block: fg, bg, and every modifier together, exactly what
-        // wherever this role is used will render.
-        let fg_color = if ce.fg_nil { Color::Reset } else { Color::Rgb(ce.fg_rgb.0, ce.fg_rgb.1, ce.fg_rgb.2) };
-        let bg_color = if ce.bg_nil { Color::Reset } else { Color::Rgb(ce.bg_rgb.0, ce.bg_rgb.1, ce.bg_rgb.2) };
-        let mut swatch_style = Style::default().fg(fg_color).bg(bg_color);
-        if ce.mods[0] { swatch_style = swatch_style.add_modifier(Modifier::BOLD); }
-        if ce.mods[1] { swatch_style = swatch_style.add_modifier(Modifier::ITALIC); }
-        if ce.mods[2] { swatch_style = swatch_style.add_modifier(Modifier::UNDERLINED); }
-        frame.render_widget(Paragraph::new(Span::styled(" Sample Aa ", swatch_style)), swatch);
-        if rest7.height == 0 {
-            return Some(title);
-        }
-
-        let hint = "j/k channel  h/l \u{b1}1  H/L \u{b1}10 (writes through immediately)";
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(hint, Style::default().fg(theme.role(Role::Muted))))),
-            Rect { x: rest7.x, y: rest7.y, width: rest7.width, height: 1 },
-        );
+        self.color_scroll.set(top);
+        self.color_view.set((header, viewport, body.len()));
+        frame.render_widget(Paragraph::new(body).scroll((top as u16, 0)), view);
         Some(title)
+    }
+
+    fn color_form_scroll(&self) -> Vec<FormScroll> {
+        if self.color_edit.borrow().is_none() {
+            return Vec::new();
+        }
+        let (header, viewport, total) = self.color_view.get();
+        if total <= viewport {
+            return Vec::new();
+        }
+        let rows = header..header + viewport as u16;
+        vec![FormScroll { rows: Some(rows), total, viewport, position: self.color_scroll.get() }]
     }
 }
 
@@ -905,6 +954,49 @@ mod tests {
         };
         let state = AppState::new(std::env::temp_dir());
         ext.handle_intent(&intent, &state);
+    }
+
+    /// A preset's role shows the editor too, but read-only: j/k walk it,
+    /// h/l write nothing.
+    #[test]
+    fn a_presets_role_opens_the_editor_read_only() {
+        let ext = ThemeExtension::new(Arc::new(RwLock::new(ThemeRegistry::bundled())));
+        ext.bind_store(&theme_options());
+        let mut state = AppState::new(themes_base().join("nord"));
+        state.entries = vec![Entry::virtual_leaf(themes_base().join("nord").join("cursor"), "cursor".into())];
+        assert_eq!(ext.on_cursor_changed(&state), vec![Intent::HostFunctionForm(Some(ID.into()))]);
+        let key = |k: &str| ext.handle_intent(&ExtensionIntent { extension: ID.into(), intent: k.into(), data: ExtensionValue::Nil }, &state);
+        key("channel-next");
+        assert_eq!(ext.color_edit.borrow().as_ref().map(|ce| ce.channel), Some(1));
+        assert!(key("color-inc").is_empty(), "a preset is never written");
+    }
+
+    /// An action leaf (Set active, Duplicate, the preset header, …) shows
+    /// what Enter does instead of the role editor.
+    #[test]
+    fn an_action_leaf_shows_what_enter_does() {
+        let ext = ThemeExtension::new(Arc::new(RwLock::new(ThemeRegistry::bundled())));
+        ext.bind_store(&theme_options());
+        let mut state = AppState::new(themes_base().join("nord"));
+        state.entries = vec![Entry::virtual_leaf(themes_base().join("nord").join("duplicate"), "Duplicate…".into())];
+        assert_eq!(ext.on_cursor_changed(&state), vec![Intent::HostFunctionForm(Some(ID.into()))]);
+        assert!(ext.action.borrow().as_deref().is_some_and(|t| t.starts_with("Copy \"nord\"")));
+        assert!(ext.color_edit.borrow().is_none());
+    }
+
+    /// Themes are listed by slug under the theme screen, the active one
+    /// marked; a name whose slug is taken is refused.
+    #[test]
+    fn themes_are_listed_by_slug_with_the_active_one_marked_and_slugs_stay_unique() {
+        let ext = ext_with_custom("My Theme", "nord");
+        let node = ThemeNode { state: ext.state.clone() };
+        let names: Vec<String> = node.list(&themes_base()).unwrap().into_iter().map(|e| e.name).collect();
+        assert!(names.contains(&format!("my-theme {} (custom)", crate::ui::chrome::CHECK_MARK)), "{names:?}");
+        assert!(names.contains(&"nord (preset)".to_string()), "{names:?}");
+        assert!(node.list(&themes_base().join("my-theme")).is_ok());
+        let reg = ext.state.read().unwrap();
+        assert!(matches!(name_clash(&reg, "my-THEME!", None), Some(Intent::Notify(_))));
+        assert!(name_clash(&reg, "my-THEME!", Some("My Theme")).is_none(), "renaming keeps its own slug");
     }
 
     #[test]

@@ -94,6 +94,13 @@ impl Conditions {
             Box::new(|s| s.function.sublayout == SubLayout::Exec),
         );
         self.register("function-visible", Box::new(|s| s.function.visible));
+        // The panel shows plain content: the content sublayout with no form
+        // holding it. The content keys (scroll, search, line numbers, open,
+        // hide) gate on this, so a form's own keys are not shadowed by them.
+        self.register(
+            "panel-content",
+            Box::new(|s| s.function.sublayout == SubLayout::Content && s.function.form_owner.is_none()),
+        );
         self.register("has-filter", Box::new(|s| !s.filter_stack.is_empty()));
         // Layout conditions for the select layout (app/layout.scm).
         self.register(

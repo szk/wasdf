@@ -24,6 +24,8 @@ pub fn run(cwd: PathBuf) -> io::Result<Option<PathBuf>> {
     app.ui.set_graphics_support(terminal::graphics_support());
     // What graphics are on screen; emits only the changes (ui/graphics.rs).
     let mut graphics = crate::ui::graphics::Output::new(terminal::remote());
+    // The directory the window is named after; `None` = name it again.
+    let mut titled: Option<PathBuf> = None;
 
     // While a Suspended child (the editor) runs in the foreground, the input
     // thread must not also read stdin — otherwise it steals the editor's input
@@ -83,6 +85,12 @@ pub fn run(cwd: PathBuf) -> io::Result<Option<PathBuf>> {
         if let Err(e) = terminal::write_graphics(&mut term, &cmds) {
             break Err(e);
         }
+        if titled.as_ref() != Some(&app.state.cwd) {
+            if let Err(e) = terminal::write_title(&mut term, &app.state.cwd) {
+                break Err(e);
+            }
+            titled = Some(app.state.cwd.clone());
+        }
         app.after_draw();
         if app.should_quit() {
             break Ok(());
@@ -119,8 +127,10 @@ pub fn run(cwd: PathBuf) -> io::Result<Option<PathBuf>> {
                 Ok(t) => term = t,
                 Err(e) => break Err(e),
             }
-            // A fresh screen: nothing of ours is on it.
+            // A fresh screen: nothing of ours is on it, and the child may
+            // have renamed the window.
             graphics.invalidate();
+            titled = None;
             app.after_suspend();
         }
     };

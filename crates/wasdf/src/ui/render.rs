@@ -253,12 +253,12 @@ fn render_input_form(
     match form {
         InputFormState::Text { value, cursor } => render_text_body(frame, body, value, *cursor),
         InputFormState::Bool { value } => {
-            render_choice_body(frame, body, &["On".into(), "Off".into()], if *value { 0 } else { 1 })
+            render_choice_body(frame, body, &["On".into(), "Off".into()], if *value { 0 } else { 1 }, theme)
         }
-        InputFormState::Choice { options, selected } => render_choice_body(frame, body, options, *selected),
+        InputFormState::Choice { options, selected } => render_choice_body(frame, body, options, *selected, theme),
         InputFormState::Int { value, min, max, .. } => render_int_body(frame, body, *value, *min, *max),
         InputFormState::List { items, selected, editing } => {
-            render_list_body(frame, body, items, *selected, editing)
+            render_list_body(frame, body, items, *selected, editing, theme)
         }
     }
 }
@@ -289,15 +289,15 @@ fn render_text_body(frame: &mut Frame, area: Rect, value: &str, cursor: usize) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-/// `Bool`/`Choice`: a `List` of options, the selected row reverse-video —
+/// `Bool`/`Choice`: a `List` of options, the selected row in the cursor role —
 /// the same transient-`ListState` pattern `ui/middle.rs::render_select_candidates`
 /// already uses (no ratatui widget state ever lives in `AppState`).
-fn render_choice_body(frame: &mut Frame, area: Rect, options: &[String], selected: usize) {
+fn render_choice_body(frame: &mut Frame, area: Rect, options: &[String], selected: usize, theme: &Theme) {
     let items: Vec<ListItem> = options
         .iter()
         .enumerate()
         .map(|(i, o)| {
-            let style = if i == selected { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+            let style = if i == selected { theme.cursor(true) } else { Style::default() };
             ListItem::new(Line::from(Span::styled(o.clone(), style)))
         })
         .collect();
@@ -324,6 +324,7 @@ fn render_list_body(
     items: &[String],
     selected: usize,
     editing: &Option<(usize, String, usize)>,
+    theme: &Theme,
 ) {
     let mut rows: Vec<Row> = items
         .iter()
@@ -333,7 +334,7 @@ fn render_list_body(
                 Some((idx, buf, cursor)) if *idx == i => caret_line(buf, *cursor),
                 _ => Line::from(item.clone()),
             };
-            let style = if i == selected { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+            let style = if i == selected { theme.cursor(true) } else { Style::default() };
             Row::new(vec![Cell::from(text)]).style(style)
         })
         .collect();
@@ -342,11 +343,10 @@ fn render_list_body(
         Some((idx, buf, cursor)) if *idx == usize::MAX => caret_line(buf, *cursor),
         _ => Line::from("+ Add item"),
     };
-    let add_style = if add_selected { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+    let add_style = if add_selected { theme.cursor(true) } else { Style::default() };
     rows.push(Row::new(vec![Cell::from(add_text)]).style(add_style));
     let confirm_selected = selected == items.len() + 1;
-    let confirm_style =
-        if confirm_selected { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+    let confirm_style = if confirm_selected { theme.cursor(true) } else { Style::default() };
     rows.push(Row::new(vec![Cell::from(format!("{} Confirm", crate::ui::chrome::CHECK_MARK))]).style(confirm_style));
     let table = Table::new(rows, [Constraint::Percentage(100)]);
     frame.render_widget(table, area);

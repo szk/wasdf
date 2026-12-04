@@ -32,6 +32,16 @@ use crate::vfs::VfsProvider;
 
 pub use registry::ExtensionRegistry;
 
+/// A scrollbar a form asks its frame to draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormScroll {
+    /// The form's inner rows the bar sits beside; `None` = all of them.
+    pub rows: Option<std::ops::Range<u16>>,
+    pub total: usize,
+    pub viewport: usize,
+    pub position: usize,
+}
+
 /// What core hands an extension when asking it for its function-panel content.
 /// The extension reads `func` (its view state) and the viewport `width`×`height`
 /// and returns a logical [`PanelView`]; core lays it out.
@@ -237,13 +247,19 @@ pub trait Extension: Send {
         None
     }
 
-    /// The scroll extent of the form this extension just drew, as
-    /// `(total rows, position)`. Core turns it into the same scrollbar and the
-    /// same post-draw scroll clamp every other function-panel frame gets, so a
-    /// hosted form scrolls like the rest of the panel instead of being a
-    /// special case. `None` (the default) means the form does not scroll.
-    fn form_scroll(&self, _ctx: &FunctionRenderCtx) -> Option<(usize, usize)> {
-        None
+    /// The scrollbars of the form this extension just drew, each beside its
+    /// own inner rows on the frame's right border (doc/UI.md, Borders and
+    /// Scrollbars). A bar over the whole panel (`rows: None`) also bounds the
+    /// panel's own scroll offset after the draw, like every other
+    /// function-panel frame. Empty (the default) means the form does not scroll.
+    fn form_scroll(&self, _ctx: &FunctionRenderCtx) -> Vec<FormScroll> {
+        Vec::new()
+    }
+
+    /// Inner rows of the form just drawn that the frame crosses with a divider
+    /// joined to both side borders (`├───┤`). The form leaves those rows blank.
+    fn form_rules(&self, _ctx: &FunctionRenderCtx) -> Vec<u16> {
+        Vec::new()
     }
 
     /// Subtrees grafted under `@/settings/<category>`, or onto this
@@ -288,7 +304,7 @@ pub trait Extension: Send {
 pub fn bundled(config_dir: Option<std::path::PathBuf>) -> Vec<Box<dyn Extension>> {
     vec![
         Box::new(preview::PreviewExtension::default()),
-        Box::new(archive::ArchiveExtension),
+        Box::new(archive::ArchiveExtension::new()),
         Box::new(pty::PtyExtension::new()),
         Box::new(bookmarks::BookmarksExtension::new(config_dir.clone())),
         Box::new(lscolors::LsColorsExtension::new()),

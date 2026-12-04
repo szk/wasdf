@@ -11,9 +11,16 @@
     ;; The same two keys from the function panel, so a released session can be
     ;; resumed or a second one opened without first stepping back to the file
     ;; panel. h/l are reclaimed there as well: horizontally scrolling a terminal
-    ;; is meaningless, whereas stepping through the open sessions is not. Core's
-    ;; own j/k already scroll the panel and w/a/s/d still drive the file cursor.
+    ;; is meaningless, whereas stepping through the open sessions is not. The
+    ;; panel's own content keys are off while a form holds it, so a released
+    ;; session binds its scrolling (and Enter / q / Esc) itself; w/a/s still
+    ;; drive the file cursor.
     (file function (
+        ("j" scroll-down pty-released "scroll") ("Down" scroll-down pty-released)
+        ("k" scroll-up pty-released "scroll") ("Up" scroll-up pty-released)
+        ("g" scroll-top pty-released "top/bottom") ("G" scroll-bottom pty-released "top/bottom")
+        ("Enter" open pty-released "open")
+        ("q" hide-function-panel pty-released "hide") ("Esc" hide-function-panel pty-released)
         ("x" (ext "pty" "shell") "shell")
         ("X" (ext "pty" "new-shell") "new shell")
         ("h" (ext "pty" "prev") pty-released "session")

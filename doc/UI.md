@@ -59,13 +59,18 @@ as the function-panel scroll clamp; see [ARCHITECTURE.md](ARCHITECTURE.md)).
   hides the panel; a second `d` does nothing more. The ratio is cycled only by
   `,`. In Columns/Grid the right wall just clamps; show content there with `,`.
 - `Enter` (Activate) acts on the entry from any cell/layout: enter the directory,
-  or open the file via the resolver. It does not show content.
+  or open the file via the resolver. It does not show content. A file that
+  opens as a directory (`Entry.opens_as` — an archive) is entered like one, by
+  `Enter` and by `d` in Rows; to open it externally, use the palette's `open`.
 
-**Content search focus.** While a file’s content is shown, `/` opens the search
-input and **borrows focus** to the function panel so you can type; pressing
-`Enter` submits (jumps to the first match) and **releases focus** back to the file
-list, where `n`/`p` step matches. `Esc` cancels and releases focus. So focus only
-lives in the function panel while a query is being typed.
+**Content search focus.** While content is shown, `/` opens the search
+input and **borrows focus** to the function panel so you can type. The search
+is **incremental and stays in the panel**: every change of the query re-runs it
+and jumps to the first match. Pressing `Enter` closes the input, keeps the
+matches, and **releases focus** back to the file list, where `n`/`p` step them.
+`Esc` cancels (dropping the matches) and releases focus. So focus only lives in
+the function panel while a query is being typed. A directory listing is
+searched the same way, over its entry names; the file panel is never touched.
 
 **Rows: right-aligned property columns.** In the Rows layout only, each row may
 show `PERM OWNR SIZE TIME` right-aligned after the filename, in that column
@@ -89,7 +94,7 @@ one does. OWNR and SIZE columns size themselves to their own widest value in
 the listing; PERM and TIME are fixed width. This is purely a render-time
 concern — the reducer and `AppState` are untouched, matching the geometry-free
 principle above. All four fields draw through one shared role,
-`file-row-props` (`@/settings/Display/Themes/*/file-row-props`) — distinct
+`file-row-props` (`@/settings/Extensions/theme/*/file-row-props`) — distinct
 from the top prop panel's own per-field `prop-perm-value` / `prop-ownr-value`
 / `prop-size-value` / `prop-time-value` roles, so recoloring the file list's
 property column never touches the prop panel's look, or vice versa. Themable
@@ -104,7 +109,7 @@ on/off (default on). It reuses the property area rather than a separate
 widget: the bar is drawn by painting whatever text already occupies its
 columns with a `bg` color sampled from a smooth gradient between the two ends
 of `Role::FileRowSizeGraph` (fg the gradient's left end, bg its right end,
-themable like any other role at `@/settings/Display/Themes/*/file-row-size-graph`
+themable like any other role at `@/settings/Extensions/theme/*/file-row-size-graph`
 — either end left "nil" turns the bar off too, same as the option). The
 gradient is fixed to **each row's own drawn bar**, not the property area as a
 whole: the bar's own left edge is always the left-end color, its own right
@@ -170,6 +175,14 @@ so the frame follows these rules rather than fixed positions:
   function panel anywhere else keeps its own title on its own border.
 - Border labels are drawn after every panel title, so on a shared line they
   win over a title that bled onto it.
+- **The terminal window** is named after the directory shown: the icon name
+  (OSC 1 — what tabs and docks show) is the directory's last component (`/`
+  and `@` stand for themselves), the window title (OSC 2) is `<name> - wasdf`.
+  Control characters in the name are dropped. It is written after a draw in
+  which `cwd` changed, and again after a suspended child returns. wasdf saves
+  the terminal's own title and icon name at start (`CSI 22;0t`) and restores
+  them on exit (`CSI 23;0t`); a terminal without that stack keeps the last
+  name.
 
 ## Borders and Scrollbars
 
@@ -186,6 +199,18 @@ separates two panels, that line carries the scrollbar of the panel on its left.
 A panel whose content fits its area shows a full-height thumb, equivalent to a
 plain border line. The scrollbar occupies the panel's existing right-border
 column and never consumes interior width.
+
+**Only the frame draws scrollbars.** Panel content — forms included — never
+draws a bar of its own. A panel has one bar over its whole height by default;
+a form with several independent scroll areas (CmdOp's destination folders and
+its options) gets **one bar per area**, each on the right border beside that
+area's rows (`form_scroll`); the border beside every other row stays a plain
+line. A form's section dividers are drawn by the frame too (`form_rules`):
+they cross the panel and join both side borders as `├───┤`. A neighbour's
+live scrollbar running down the shared edge (the file panel's, beside the
+function panel) keeps its whole column: the divider meets the bar instead of
+cutting it (`▋───┤`), so the bar never reads as broken. A disabled bar is a
+plain border there and keeps the junction.
 
 A panel's top border may carry a left-aligned title (`[ title ]`, or an
 unbracketed banner) and a right-aligned info string (e.g. the top row's status
@@ -228,14 +253,16 @@ row.
 
 ### Cursor rendering
 
-The row cursor of the two navigable panels — the **file list** (PANEL_FILE) and
-the **function** rows (PANEL_FUNCTION) — is drawn with explicit theme
-colours that follow the panel's focus: the `cursor-active` role (its fg / bg)
-while that panel is focused, and the subdued `cursor` role while it is
-not. The cursor is therefore always visible, brightening on focus rather than
-appearing/disappearing. (The Select candidate list and the text-input carets —
-the Select `search`/`Argument` field, the `/` content search — use a
-reverse-video block at the real caret while focused.)
+Every row cursor the user moves is drawn with the theme's cursor roles
+(`Theme::cursor`), the whole role — fg, bg, and its modifiers: the file list
+(PANEL_FILE) and a Select's entry grid, the function-panel rows (CmdOp), the
+Select candidate list and the key list, and an InputForm's option / item rows.
+The `cursor-active` role shows while that list has focus (a Select's list in its
+Navigate phase; an InputForm always), the subdued `cursor` role while it does
+not, so the cursor is always visible, brightening on focus rather than
+appearing/disappearing. Only the text-input carets — the Select
+`search`/`Argument` field, the `/` content search, a line being edited — are a
+reverse-video block at the real caret.
 
 ## Panels
 
@@ -257,7 +284,7 @@ left, each only when the machine reports it (battery: Linux
 sampled every 30 s). Too narrow, it gives up the date, the seconds, WiFi,
 then BAT. Refreshed every
 `prop.refresh-ms` (default 1000).
-| file | The file list. Its title shows the full current-directory path | kernel UI |
+| file | The file list. Its title shows the full current-directory path. The directory is re-read once a second (an async ReadDir from the kernel's tick), so changes made outside wasdf show up; the cursor stays on its entry and the selection keeps what still exists. Not while a filter is committed — its matches are the listing | kernel UI |
 | function | Renderer container (see the frame table below) | kernel UI + extensions |
 | help | Key hints, drawn in reverse video (negative). **Generated from the labelled bindings actually in force** — every chip is a key that would really fire, resolved through the same walk `handle_key` uses, so the row cannot drift from the keymap ([HELP.md](HELP.md)). While an extension holds the raw keyboard the row shows the capture's release key instead, since nothing else is reachable | kernel UI |
 | select-input | Select-mode input field | kernel UI |
@@ -458,7 +485,7 @@ knows what the selection is for.
 | file-search | FileWalk (deep) | Fuzzy | Commit | dir-listing | f on a **real** cwd (unavailable once `filter-maxed` — see below). Hits are kept as an `EntryList` (not flattened to candidates) and rendered + navigated as the file panel's entry grid — same layouts, cursor, 2-D moves, `v`. Confirm commits the matches directly into **File mode** (see "Filtering the file panel" below) |
 | filter-list | Entries (shallow) | Fuzzy | Commit | dir-listing | f on a **virtual** cwd (`@/...` — nothing for a walk to read), or f again once already inside a file-search/filter-list result view (`select-has-view`, replacing the Select in place — see "Deep search vs. shallow filter"). Otherwise identical to file-search: same `EntryList` rendering, same commit path |
 | command-palette | Commands | Fuzzy | RunCommand | none | z |
-| key-list | Static (one row per binding in force where `?` was pressed: key, label, intent — special keys first, then single keys, each alphabetically; Q and Ctrl-c left out) | None | RunCommand (rows carry no command) | none | `?` in every mode outside a text input — a cheat sheet of the mode it was opened from, laid out column-major in as many columns as the width holds. Its own scope (`select:key-list`) accepts only w/a/s/d and the arrows (2-D scroll) and Esc / q / Enter (close); every other key does nothing. An input-less Select ignores typed characters |
+| key-list | Static (one row per binding in force where `?` was pressed, written `key: description` — the key right-aligned so the colons line up, the description the binding's label, else its intent; special keys first, then single keys, each alphabetically by key name; Q and Ctrl-c left out) | None | RunCommand (rows carry no command) | none | `?` in every mode outside a text input — a cheat sheet of the mode it was opened from, laid out column-major in as many columns as the width holds. Its own scope (`select:key-list`) accepts only w/a/s/d and the arrows (2-D scroll) and Esc / q / Enter (close); every other key does nothing. An input-less Select ignores typed characters |
 | command | Static (option checkboxes from the command's `--help`/`man`) | Path | Resolve (fill Dst / Path) | command:summary | No core binding; pushed by an extension that wants this shape (initial_query prefills the input). The **Argument** input is the destination/name (free text, never filters); the **Options** list is the command's options, toggled with Space; the function panel shows the live **Command** line — the **actual external command** resolved from the chain (e.g. `cp -R …`, `mv …`), not the op key, with the marked options and target spliced in |
 
 ### Phases
@@ -753,13 +780,11 @@ handled — not per-intent focus code:
   panel), `Scroll*` / `Page*`, and `Open` — only while the function panel is on
   screen (beside a Select that gives it a hint, otherwise when shown). A hidden
   panel never takes focus: its keys would apply with nothing to show them.
-- **Exception — an active form keeps focus.** While an extension holds the
-  function panel as an active form (`SetFunctionForm`) and the panel has focus,
-  keys bound to file-targeting intents (`wasd`, `W`/`S`, `Enter` → Activate) are
-  not resolved to those intents; they go to the form as raw keys
-  ([ARCHITECTURE.md](ARCHITECTURE.md), key routing). `Tab` (FocusNextPanel) is how
-  the user steps back to the file panel without closing the form. A passive
-  form (`HostFunctionForm`) keeps the ordinary rule.
+- **Forms follow the same rule.** An active form (`SetFunctionForm`) takes
+  focus when it opens; after that its keys move focus like any other. CmdOp's
+  `wasd` / `W` / `S` choose the sources in the file panel (focus goes there)
+  and its `jk` / `hl` / `/` pull focus back to the form
+  ([CMDOP.md](CMDOP.md), Keys).
 - Every other intent (mode stack, initiators that manage focus themselves —
   rename/edit, function search, the explicit `FocusPanel`/`FocusNext` ops, async
   results, quit) leaves focus unchanged.
@@ -767,8 +792,7 @@ handled — not per-intent focus code:
 So pressing `hjkl` from the file panel both operates the function panel **and**
 moves focus there; pressing `wasd` from the function panel both moves the file
 cursor **and** returns focus to the file panel. To make this reciprocal, the
-function panel also binds `wasd → Cursor*` (except under an active form, above)
-and `h`/`l → FuncLeft/Right`
+function panel also binds `wasd → Cursor*` and `h`/`l → FuncLeft/Right`
 (content), so the same keys mean the same panel from either side. The panel ids
 are the shared `core::PANEL_FILE` / `PANEL_FUNCTION` constants — the single source
 of truth the reducer writes and the middle renderer recognizes.
@@ -783,6 +807,7 @@ The meaning of Enter is resolved per focused panel.
 | file | file under the cursor | Activate: open the file via the resolver (single target). Viewing the content is `d` / `,`, not Enter ("d = look, Enter = do") |
 | function | Content frame | Open (via the resolver, single target); while the search input is open, instead submits the search |
 | function | Exec frame | back to the Content frame. Not a process re-run |
+| either | CmdOp open | run the operation — **the one exception**: while the builder is open, Enter on the file panel runs it too instead of acting on the entry ([CMDOP.md](CMDOP.md)) |
 | select panels | — | Confirm: Input phase switches to Navigate; Navigate confirms |
 | Policy overlay | — | allow |
 
@@ -800,7 +825,7 @@ Core layer (`app/keymap.scm`):
 | s, Down | CursorDown | move the cursor down one cell (clamp at the column bottom) |
 | a, Left | CursorLeft | move the cursor one column left; at the leftmost column, parent directory |
 | d, Right | CursorRight | move the cursor one column right; at the **Rows** right wall, dir → enter, file → show its content (Columns/Grid clamp) |
-| Enter, e | Activate | enter the directory, or open the file via the resolver (any cell, any layout) |
+| Enter, e | Activate | enter the directory (or a file that opens as one — an archive), or open the file via the resolver (any cell, any layout) |
 | W, S | CursorTop, CursorBottom | first / last entry |
 | v | CycleListLayout | Rows → Columns → Grid → Rows |
 | k, j | FuncUp, FuncDown | scroll the function panel |
@@ -815,7 +840,7 @@ Core layer (`app/keymap.scm`):
 | c, m, R, M | start copy / move / rename / create | the built-in CmdOp builder ([CMDOP.md](CMDOP.md)) |
 | , | CycleFunctionPanel | hidden → 2:1 → 1:1 → 1:2 → hidden |
 | . | ToggleDotFiles | toggle hidden files |
-| @ | ToggleVfsRoot | jump to the VFS root, or back to the real filesystem |
+| @ | ToggleVfsRoot | `Menu` — jump to the VFS root (the `@` menu: settings, bookmarks, …), or back to the real filesystem; on the help row between `quit` and `?` |
 | ~ | `(navigate-to "~")` | the home directory (`env.home`, captured at boot) |
 | Esc | ClearFilter (`:when has-filter`), else ClearSelection | pop one filter level while filtered; else clear the selection |
 | r | Refresh | reload |
@@ -830,10 +855,11 @@ Extension layer, bundled extensions (user-overridable):
 | x, X | resume a shell / open a new one | pty ([PTY.md](PTY.md)) |
 | d | delete the released session on screen (function panel, `:when pty-released`; takes `d` from the file cursor there) | pty |
 | e | the editor in a PTY (`:when (option "pty.edit-host")`), overriding Activate | pty |
-| / ; n, p | start content search (`:when (and function-visible sublayout-content)`); next / previous match (`:when function-has-matches`) | preview |
+| / ; n, p | start content search (`:when (and function-visible panel-content)`); next / previous match (`:when function-has-matches`) | preview |
 | B | bookmark the current path | bookmarks |
 | Backspace, Delete | remove the bookmark under the cursor (`:when bookmarks-cursor`) | bookmarks |
-| p, P | pack the selection (`:when has-selection`); unpack the cursor archive (`:when cursor-is-archive`) | archive |
+| p | unpack: the archive under the cursor (`:when (and cursor-is-archive (not in-archive) (not function-has-matches))`), or inside an archive the targets (`:when (and in-archive (not function-has-matches))`) — while the content search has matches, `p` stays the previous match | archive |
+| P | pack the targets (`:when (not cwd-virtual)`; inside an archive a notice) | archive |
 | j k h l (H L) | drive the role color editor (`:when theme-color-active`) | theme ([THEME.md](THEME.md)) |
 
 ## Function Panel (panel-scoped bindings, function panel focused)
@@ -841,7 +867,10 @@ Extension layer, bundled extensions (user-overridable):
 Core bindings (embedded defaults): vertical scroll, line numbers, open/back,
 kill, cycle, hide must work with zero extensions, so they live in core. Scroll,
 jump, cycle, hide, and focus work in **both** frames (Content and Exec — the
-vertical scroll is shared); the rest are frame-specific.
+vertical scroll is shared); the rest are frame-specific. The content keys are
+gated on `panel-content` — the Content frame with **no form holding the panel**
+— so a form's own keys (CmdOp's, a released pty session's, which binds its own
+scrolling) are never shadowed by them.
 
 | Key | Intent | Frame | Description |
 |-----|--------|-------|-------------|
@@ -866,16 +895,15 @@ condition holds:
 
 | Key | Intent | Condition | Description |
 |-----|--------|-----------|-------------|
-| h, Left; l, Right | FuncLeft, FuncRight | | horizontal scroll of the text/hex content |
-| / | FunctionSearchStart | content | open the less-style search input |
-| Enter | FunctionSearchSubmit | search input open | run the search (hands the query to the owning extension), jump to the first match |
-| Esc | FunctionSearchCancel | search input open | close the search input |
+| / | FunctionSearchStart | content | open the search input; each keystroke hands the query to the owning extension and jumps to the first match (text, hex, markdown, a directory's entry names) |
+| Enter | FunctionSearchSubmit | search input open | close the input, keep the matches |
+| Esc | FunctionSearchCancel | search input open | close the input, drop the matches |
 | n | FunctionSearchNext | search has matches | next match |
 | p | FunctionSearchPrev | search has matches | previous match |
 
 The same extension also binds the search into the **file-panel** scope (so a
 content can be searched without focusing it): `/` (`:when (and function-visible
-sublayout-content)`) starts the search and borrows focus to the function panel for
+panel-content)`) starts the search and borrows focus to the function panel for
 typing; on submit/cancel the reducer returns focus to the file panel, where `n`/`p`
 (`:when function-has-matches`) step the matches. See "File-list layouts" above.
 
@@ -979,8 +1007,9 @@ the kernel rebuilds the User layer and re-runs collision detection.
 
 **Extension priority.** Every registered extension has a rank: its position in
 the store's `extensions` display order, starting at 1. The default order is
-registration order (bundled extensions in `bundled()` order, then optional
-extensions in manifest file-name order); `(order! 'extensions '(…))` — or the
+registration order (`theme` first, so the theme screen heads
+`@/settings/Extensions`; then the other bundled extensions in `bundled()` order,
+`settings`, and optional extensions in manifest file-name order); `(order! 'extensions '(…))` — or the
 settings UI — reorders it, and extensions it does not list follow in
 registration order. A lower rank means
 higher priority, everywhere one extension must be chosen over another: a key
@@ -1007,6 +1036,28 @@ Conditional bindings use `:when` clauses — the closed predicate grammar,
 evaluated natively with no Scheme round trip on the input path
 ([SCHEME.md](SCHEME.md)).
 
+## Editing `@/settings`
+
+Directories browse as anywhere else. When the file cursor rests on an editable
+leaf — an option with a one-line value, or an extension's `Priority` — the
+`settings` extension shows it in the function panel as a **passive**,
+cursor-follow form (`HostFunctionForm`: the file panel keeps focus, so `wasd`
+keeps moving between leaves). The panel is taken only when no other form
+holds it, and given back when the cursor leaves such a leaf.
+
+| Leaf | Panel | Keys (`settings-editor-active`, from either panel) |
+|------|-------|------|
+| Bool | a menu: `on` / `off` | j / k choose |
+| Choice | a menu of the choices | j / k choose |
+| Int, Priority | the number and its range | l / k +1, h / j −1, L / H ±10 |
+| Text, List | the value | Enter opens the editor (InputForm) |
+| About (`@/settings/Extensions/<id>/About`) | the extension's name only | none |
+
+Every step writes straight through as a `Configure` (no confirm step) and the
+leaf's `label: value` row follows. Enter on any leaf still opens its InputForm.
+Structured options (record / map) have no leaf editor; their owners serve
+settings nodes for them (the theme screen, doc/THEME.md).
+
 ## Key Model
 
 A `Key` is a code, modifiers, and an event kind:
@@ -1019,6 +1070,10 @@ A `Key` is a code, modifiers, and an event kind:
   under the Kitty keyboard protocol). Shift is folded into a character and kept
   only for non-character codes;
 - **kind** — Press, Repeat, Release.
+
+Key strings in keymaps use the full names; the help row and the key list show
+three of them short: `Space` → `SPC`, `Delete` → `DEL`, `Backspace` → `BS`
+(`ui::bottom::key_label`).
 
 wasdf asks its own terminal for the Kitty keyboard protocol at startup
 (disambiguated escapes, event types, alternate keys, all keys as escapes) and

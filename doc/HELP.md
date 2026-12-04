@@ -73,14 +73,19 @@ through it and the row shows both the overlay's keys and those beneath.
 - **Order** is the store's `help` display order when it lists the label;
   labels it does not list follow **alphabetically** (case-insensitive). With
   no `help` order set, the lead is `cursor`, `select`, `edit`, `find`, `move`,
-  `delete`, `shell`, `quit`, `help` — so the File row reads
-  `wasd cursor  Space select  edit  find  move  Delete  x shell  quit  ? help …`.
+  `delete`, `shell`, `quit`, `Menu`, `help` — so the File row reads
+  `wasd cursor SPC select edit find move DELete x shell quit @ Menu ? help …`.
   A user `(order! 'help …)` replaces that lead. Bindings are written in the
   order they should read (`w a s d`).
 - **Chips.** When the key spells the start of its label (case-insensitively)
   the chip *is* that part of the label, highlighted (`f`+`ind`, `E`+`dit full`,
-  `Del`+`ete`); otherwise the chip precedes the label (`x shell`). The row
-  spells Delete as `Del`.
+  `DEL`+`ete`); otherwise the chip precedes the label (`x shell`). The row
+  and the key list spell three keys short: Space as `SPC`, Delete as `DEL`,
+  Backspace as `BS` ([UI.md](UI.md), Key Model).
+- **Spacing.** The row starts at its left edge, with no padding (`wasd cursor
+  …`). Entries are separated by one cell styled by the theme role **`help-gap`**
+  (the built-in themes give it a background a step darker than the bar's —
+  lighter in `light` — so the entries stand apart). The space between a chip and its label belongs to the entry (`help`).
 - **Overflow** clips at the row width.
 
 ## Keyless entries
@@ -90,6 +95,11 @@ or an InputForm is for) comes from the mode that opened the input:
 `SelectSpec.input_hint` and `InputFormSpec.input_hint`. `render_bottom`
 prepends the active mode's hint as the first, keyless entry. The function-panel
 search input keeps its hint in `PanelSearch`.
+
+A **function-panel form input** (`BeginInput`, e.g. CmdOp's name field) takes
+every key but Enter / Esc, so the keymap row would only promise keys that type.
+The row is then the input's own `hint`, `Enter done` (multi-line: `Enter new
+line (on a blank line: done)`), and `Esc cancel`.
 
 ## A captured keyboard
 

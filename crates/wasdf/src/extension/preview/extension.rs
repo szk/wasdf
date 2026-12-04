@@ -290,6 +290,11 @@ impl Extension for PreviewExtension {
                 texts = blocks.iter().map(|b| b.text().unwrap_or_default()).collect();
                 &texts
             }
+            // One block per entry, its text as `view` shows it.
+            Some(Decoded::Dir { entries }) => {
+                texts = entries.iter().map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect();
+                &texts
+            }
             _ => return Vec::new(),
         };
         vec![Intent::SetSearchMatches(search::find_matches(lines, query))]

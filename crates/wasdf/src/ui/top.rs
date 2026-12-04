@@ -685,7 +685,7 @@ fn metric_row(
     let name_str = format!("{name} ");
     let (bar_w, sep, value_w) = row_columns(&name_str, cfg, width);
 
-    let val_style = Style::default().fg(cascade_fg(theme, value_role));
+    let val_style = theme.style(value_role);
     let mut spans = vec![Span::styled(name_str, theme.style(label_role))];
     if bar_w >= 1 {
         if cfg.bar {
@@ -696,12 +696,17 @@ fn metric_row(
             spans.push(Span::styled(bar, theme.style(bar_role)));
         } else {
             // Keep the value at the right edge even with the gauge hidden.
-            spans.push(Span::styled(" ".repeat(bar_w), val_style));
+            spans.push(Span::raw(" ".repeat(bar_w)));
         }
     }
     if value_w > 0 {
-        spans.push(Span::styled(" ".repeat(sep), val_style));
-        spans.push(Span::styled(fit_right(value, value_w), val_style));
+        spans.push(Span::raw(" ".repeat(sep)));
+        // Right-aligned: the padding stays plain so the role's bg / underline
+        // covers the value itself.
+        let field = fit_right(value, value_w);
+        let pad = field.len() - field.trim_start().len();
+        spans.push(Span::raw(field[..pad].to_string()));
+        spans.push(Span::styled(field[pad..].to_string(), val_style));
     }
     Line::from(spans)
 }
@@ -733,14 +738,6 @@ fn fit_left(s: &str, w: usize) -> String {
     }
     let t: String = s.chars().take(w).collect();
     format!("{t:<w$}")
-}
-
-/// `Fg`-cascade: if the specific role resolves to Reset, fall back to the
-/// global `Fg` role, which itself defaults to Reset (terminal default).
-#[inline]
-fn cascade_fg(theme: &Theme, role: Role) -> ratatui::style::Color {
-    let c = theme.role(role);
-    if c == ratatui::style::Color::Reset { theme.role(Role::Base) } else { c }
 }
 
 /// Compact count formatter for op rates: `999`, `1K`, `12M`.
@@ -806,7 +803,7 @@ fn disk_row(
 
     let lbl = theme.style(label_role);
     let bar = theme.style(bar_role);
-    let val = Style::default().fg(cascade_fg(theme, value_role));
+    let val = theme.style(value_role);
     let mut spans = vec![Span::styled(name_str, lbl)];
 
     // The gauge area holds: "R" + gauge + " W" + gauge → 3 decoration chars (a
@@ -837,9 +834,9 @@ fn disk_row(
     if value_w > 0 {
         // Keep the value at the right edge even if the gauges were not drawn.
         if !drew_gauges && gauge_area >= 1 {
-            spans.push(Span::styled(" ".repeat(gauge_area), val));
+            spans.push(Span::raw(" ".repeat(gauge_area)));
         }
-        spans.push(Span::styled(" ".repeat(sep), val));
+        spans.push(Span::raw(" ".repeat(sep)));
         spans.push(Span::styled(
             disk_value(ds.r_rate as u64, ds.w_rate as u64, value_w),
             val,
@@ -903,7 +900,7 @@ fn prop_line(
     let value = if avail > 1 { text::ellipsize(value, avail) } else { value.to_string() };
     Line::from(vec![
         Span::styled(prefix, theme.style(label_role)),
-        Span::styled(value, Style::default().fg(cascade_fg(theme, value_role))),
+        Span::styled(value, theme.style(value_role)),
     ])
 }
 

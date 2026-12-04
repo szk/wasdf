@@ -19,6 +19,11 @@
   ;; CmdOp: where an edited builder command runs — "" is the Exec frame, an
   ;; extension id hands it to that extension's "run" (the runner contract).
   (option "cmdop.runner"        "CmdOp" text ""  "runner")
+  ;; CmdOp layout: the rows the options and the destination folders keep
+  ;; when the panel is short (the options sit at the bottom; the folders
+  ;; take what is left).
+  (option "cmdop.options-min-rows"     "CmdOp" (int 1 50) 5 "options-min-rows")
+  (option "cmdop.destination-min-rows" "CmdOp" (int 1 50) 3 "destination-min-rows")
 
   ;; Layout
   ;; How often the top row's live readout (the clock) redraws when nothing

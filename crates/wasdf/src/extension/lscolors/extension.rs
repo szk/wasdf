@@ -486,6 +486,7 @@ mod tests {
             accessed: None,
             symlink_target: None,
             activation: None,
+            opens_as: None,
         }
     }
 

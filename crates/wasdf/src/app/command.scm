@@ -12,6 +12,7 @@
     (touch           "create an empty file (or mkdir a directory — M)" (ext cmdop start-create))
     (delete          "delete selection/cursor"   delete-selected)
     (edit            "edit in $EDITOR"           start-edit)
+    (open            "open the cursor file with its application" open)
     (home            "go to the VFS root"        (navigate-to "@"))
     (bookmarks       "open bookmarks"            (navigate-to "@/bookmarks"))
     (settings        "open settings"             (navigate-to "@/settings"))

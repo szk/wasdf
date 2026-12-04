@@ -19,7 +19,7 @@ use crate::core::{
     AppEvent, AppState, ExtensionIntent, ExtensionValue, InputCapture, Intent, Key, KeyCode, Mods,
     OptionStore,
 };
-use crate::extension::{About, Extension, FunctionRenderCtx};
+use crate::extension::{About, Extension, FormScroll, FunctionRenderCtx};
 use crate::script::codec;
 use crate::services::command::CommandDef;
 use crate::vfs::VfsProvider;
@@ -555,9 +555,12 @@ impl Extension for PtyExtension {
         self.close()
     }
 
-    fn form_scroll(&self, _ctx: &FunctionRenderCtx) -> Option<(usize, usize)> {
-        self.attached_ok()?;
-        Some(self.scroll_extent.get())
+    fn form_scroll(&self, ctx: &FunctionRenderCtx) -> Vec<FormScroll> {
+        if self.attached_ok().is_none() {
+            return Vec::new();
+        }
+        let (total, position) = self.scroll_extent.get();
+        vec![FormScroll { rows: None, total, viewport: ctx.height.max(1) as usize, position }]
     }
 
     fn on_tick(&self, _state: &AppState) -> Vec<Intent> {

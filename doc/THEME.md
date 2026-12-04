@@ -11,7 +11,7 @@ A `Theme` (core type, `core/theme.rs`) maps every `Role` to a style: a
 foreground, a background, and Bold / Italic / Underline. `Color::Reset` is
 **nil** — literally no color. Every item that has both a foreground and a
 background is **one role carrying both** (`cursor`, `match`, `notice-info`,
-`help-key`, …) — there are no separate `-fg` / `-bg` roles. Presets are
+`help-key`, `help-gap` — the cell between two help-row entries, …) — there are no separate `-fg` / `-bg` roles. Presets are
 `(quote …)` data in `theme/presets.scm`, interpreted by the extension itself.
 User themes are presets' copies with per-role overrides.
 
@@ -51,28 +51,48 @@ For every other role, `Theme::style` resolves:
 
 `Role::Base` resolves to its own fg / bg with no fallback.
 
-## `@/settings/Display/Themes`
+## `@/settings/Extensions/theme`
 
-Contributed as a `SettingsNode` anchored to the Display category; the settings
-host hands the node its base path, and the editor's cursor-follow gate compares
-against that path rather than a hardcoded one:
+The themes live on the extension's own settings screen, contributed as a
+`SettingsNode` merged into it (anchor `("theme", "")`): its entries are listed
+on the screen itself, before Priority and About, and it serves every path
+below. The node owns `theme.active` and `theme.custom`, so neither shows as a
+plain option leaf.
 
 | Path | Entries |
 |------|---------|
-| `Themes/` | one directory per theme (the active one badged), `+ New theme…` |
-| `Themes/<theme>/` | `Set active` (unless active); one leaf per role showing its current look; for a preset a header (`preset — duplicate to edit`) and `Duplicate…`; for a custom theme also `Rename…` and `Delete` |
+| `theme/` | one directory per theme named by its **slug**, labelled `<slug> (preset)` / `<slug> (custom)`, the active one `<slug> * (…)`; then `+ New theme…` |
+| `theme/<slug>/` | `Set active` (unless active); one leaf per role showing its current look; for a preset a header (`preset — duplicate to edit`) and `Duplicate…`; for a custom theme also `Rename…` and `Delete` |
+
+A theme's **slug** is its name lowercased, every run of anything but letters
+and digits one `-` (`My Theme` → `my-theme`). Two themes may not share a slug: new, duplicate, and
+rename refuse such a name (or one with no letter or digit) with a notice.
 
 New, duplicate, and rename ask for a name through `Mode::InputForm`; delete
 confirms through Policy.
 
 ## The role editor
 
-The editor is **cursor-follow**: when the file cursor lands on a custom theme's
+The editor is **cursor-follow**: when the file cursor lands on any theme's
 role leaf, `on_cursor_changed` seeds the editor from that role's resolved style
 and hosts the panel with `HostFunctionForm(Some("theme"))` — the passive form
 claim that leaves focus on the file panel, so `wasd` keeps browsing roles while
-`hjkl` edits whichever role is under the cursor. Leaving a role (a preset's
-role, another leaf, another directory) releases the panel the same way.
+`hjkl` edits whichever role is under the cursor. Leaving a role (another
+leaf, another directory) releases the panel the same way.
+
+The other leaves of a theme directory — `Set active`, `Duplicate…`, the
+preset header, `Rename…`, `Delete` — host the panel the same way, showing
+only what Enter does there (e.g. `Copy "nord" into a new custom theme. Asks
+for the new theme's name.`); the editor's hjkl keys are off
+(`theme-color-active` holds on role leaves only).
+
+A **preset's** role opens the same editor **read-only**: its first row says so
+(`read-only preset — Enter: duplicate to edit`) and never scrolls away; `j`/`k`
+walk the items, `h`/`l`/`H`/`L` write nothing.
+
+The editor's rows scroll: when `j`/`k` would move the focused item out of a
+short panel, the view follows it, and a scrollbar (`form_scroll`) sits beside
+the scrolled rows.
 Activating a role leaf (`edit-role`) runs the same seed-and-host logic.
 
 A role's fg, bg, and modifiers are **one setting**, edited together. The

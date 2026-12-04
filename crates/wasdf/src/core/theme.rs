@@ -70,6 +70,8 @@ pub enum Role {
     // Help bar (bottom row)
     Help,
     HelpKey,
+    /// The one cell between two help-row entries (`wasd cursor`·`SPC select`).
+    HelpGap,
 }
 
 impl Role {
@@ -128,6 +130,7 @@ impl Role {
         Role::FileRowSizeGraph,
         Role::Help,
         Role::HelpKey,
+        Role::HelpGap,
     ];
     pub const COUNT: usize = Role::ALL.len();
 
@@ -191,6 +194,7 @@ impl Role {
             Role::FileRowSizeGraph => "file-row-size-graph",
             Role::Help => "help",
             Role::HelpKey => "help-key",
+            Role::HelpGap => "help-gap",
         }
     }
 
@@ -267,6 +271,7 @@ impl Theme {
         // Help bar: a dark status strip with negative (inverted) key chips.
         fg[Role::Help.idx()] = Color::White;
         fg[Role::HelpKey.idx()] = Color::Black;
+        fg[Role::HelpGap.idx()] = Color::White;
         // The file-size bar's gradient: the highlight color at its left end
         // (the largest files reach here), gray at its right end (the zero
         // point, every file's bar tip lands here).
@@ -290,6 +295,7 @@ impl Theme {
         bg[Role::NoticeError.idx()] = Color::Red;
         bg[Role::Help.idx()] = Color::DarkGray;
         bg[Role::HelpKey.idx()] = Color::White;
+        bg[Role::HelpGap.idx()] = Color::Black;
 
         Theme { fg, bg, modifiers }
     }
@@ -410,6 +416,13 @@ impl Theme {
     /// default, matching `Role::EntryDir`).
     pub fn style_by_name(&self, name: &str) -> Style {
         self.style(role_for_name(name))
+    }
+
+    /// The row cursor the user moves: `cursor-active` while its list has
+    /// focus, the subdued `cursor` otherwise. Every navigable list draws its
+    /// cursor with this, so the two roles mean the same thing everywhere.
+    pub fn cursor(&self, focused: bool) -> Style {
+        self.style(if focused { Role::CursorActive } else { Role::Cursor })
     }
 
     pub fn set_fg(&mut self, r: Role, c: Color) {

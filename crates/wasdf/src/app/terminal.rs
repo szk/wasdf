@@ -18,7 +18,7 @@ use crate::services::messages;
 /// The Kitty keyboard-protocol flags wasdf asks its own terminal for. Without
 /// these, `Ctrl-i` is indistinguishable from Tab, releases never arrive, and
 /// the super/hyper/meta modifiers are invisible — so a PTY child could never be
-/// driven faithfully no matter how good the encoder is (doc/PTY.md §C2).
+/// driven faithfully no matter how good the encoder is (doc/PTY.md, Encoding for the child).
 const KITTY_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
     .union(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
     .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS)
@@ -33,6 +33,10 @@ static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
 /// Enter the alternate screen and raw mode, returning the ratatui terminal.
 pub fn init() -> DefaultTerminal {
     let term = ratatui::init();
+    // Save the window title and icon name before anything can touch them —
+    // including the graphics probe below, which a terminal that does not know
+    // APC strings may show as its title — so `restore` hands them back.
+    let _ = io::Write::write_all(&mut io::stdout(), b"\x1b[22;0t");
     // Once, in raw mode, before crossterm's reader owns stdin.
     GRAPHICS.get_or_init(probe_graphics);
     // Best-effort. A terminal without the protocol (every Windows console, and
@@ -55,7 +59,26 @@ pub fn restore() {
     if KITTY_PUSHED.swap(false, Ordering::AcqRel) {
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = io::Write::write_all(&mut io::stdout(), b"\x1b[23;0t");
     ratatui::restore();
+}
+
+/// Name the window after the directory shown: the icon name (what tabs and
+/// docks show) is the directory's name, the window title adds the app.
+pub fn write_title(term: &mut DefaultTerminal, dir: &std::path::Path) -> io::Result<()> {
+    use std::io::Write;
+    let name = title_name(dir);
+    let out = term.backend_mut();
+    write!(out, "\x1b]1;{name}\x07\x1b]2;{name} - wasdf\x07")?;
+    out.flush()
+}
+
+/// The last component of `dir` (`/` and `@` stand for themselves), with every
+/// control character dropped: a file name must not end the OSC string and
+/// smuggle in sequences of its own.
+fn title_name(dir: &std::path::Path) -> String {
+    let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+    name.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Suspended form: drop the TUI, run the child in the foreground inheriting the
@@ -250,6 +273,16 @@ pub fn convert_key(ev: KeyEvent) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_is_the_directory_name_without_control_characters() {
+        use std::path::Path;
+        assert_eq!(title_name(Path::new("/home/u/src")), "src");
+        assert_eq!(title_name(Path::new("/")), "/");
+        assert_eq!(title_name(Path::new("@")), "@");
+        assert_eq!(title_name(Path::new("@/settings/Extensions")), "Extensions");
+        assert_eq!(title_name(Path::new("/x/a\x1b]2;evil\x07b")), "a]2;evilb");
+    }
 
     #[test]
     fn replies_tell_kitty_and_sixel_apart() {

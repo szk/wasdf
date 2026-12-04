@@ -285,9 +285,10 @@ The extension's two obligations are:
 **Releasing is not closing.** The prefix key, and a child exiting, give back the
 *keyboard* and leave the session in the panel. That is what makes the terminal
 scroll like every other function-panel frame (§5): the output stays readable,
-`k`/`j` walk the scrollback, and `x` takes the keyboard back. `Enter` keeps
-core's meaning while released — Open, the file under the file cursor, via the
-resolver; the pty extension binds no Enter. Closing the panel outright is a
+`k`/`j` walk the scrollback, and `x` takes the keyboard back. The panel's own
+content keys are off while a form holds it, so the released session binds
+them itself (`j`/`k`, `g`/`G`, `q`/`Esc` hide, and `Enter` — Open, the file
+under the file cursor, via the resolver). Closing the panel outright is a
 separate action (`pty-detach`, or `pty.close-on-exit`); `d` closes it and
 drops the session's slot as well (`pty-delete`).
 
@@ -419,7 +420,7 @@ Sessions are reached with:
 | `e` | file panel | The editor on the file under the cursor (`pty.edit-host`) |
 | `h` / `l` | function panel, released | Step left / right through the open sessions |
 | `d` | function panel, released | Delete the session on screen (`pty-delete`): its child is stopped and its slot dropped (it takes `d` from the file cursor while released) |
-| `j` / `k` | function panel, released | Scroll the terminal (core's own bindings) |
+| `j` / `k`, `g` / `G` | function panel, released | Scroll the terminal (pty binds these itself while released) |
 | `w` `a` `s` `d` | either | Move the file cursor — which gives the panel back to the preview (`d` is delete while released) |
 
 Stepping with `h`/`l` *shows* a session without
@@ -462,7 +463,8 @@ grid is pre-styled cells, which is exactly what the logical `PanelView`
 vocabulary refuses to carry. `render_form` is the sanctioned bundled-only
 escape and this is precisely its intended use.
 
-**Scrollback.** `form_scroll` reports `(scrollback + rows, position)`, so
+**Scrollback.** `form_scroll` reports one whole-panel bar (`rows: None`,
+total `scrollback + rows`, the panel height as viewport, and the position), so
 the panel draws the same scrollbar as any other frame and core clamps the scroll
 for us. Core counts rows from the top of the content and vt100 counts rows back
 from the live screen, so `Session::scroll_to` inverts between them — without
@@ -637,7 +639,7 @@ Options are read through `Host.options`.
 
 pty implements core's **runner contract** ([CMDOP.md](CMDOP.md)): with the core
 option `cmdop.runner` set to `"pty"`, a command the built-in CmdOp builder
-assembles runs on a PTY instead of the Exec frame. CmdOp then emits:
+assembles runs on a PTY instead of in the background. CmdOp then emits:
 
 ```rust
 vec![
@@ -657,7 +659,7 @@ vec![
 
 Core never names `pty`: the id comes from the user's option value. With the
 option empty (the default), or naming an extension that is not registered,
-CmdOp runs the command as `Execute`.
+CmdOp runs the command as `RunBackground` (a notice reports the outcome).
 
 ### What `"run"` does
 
@@ -716,7 +718,7 @@ edits, and a user binding still wins over both.
 - `portable-pty` uses **ConPTY** on Windows (`src/win/conpty.rs`), which needs
   Windows 10 1809+. Its winpty fallback needs an external `winpty-agent.exe`;
   do not depend on it. If `openpty` fails, follow the project rule — notify,
-  and let the caller fall back (a runner request to `Intent::Execute`, Edit to
+  and let the caller fall back (a runner request to `Intent::RunBackground`, Edit to
   `Plan::Suspend`).
 - **uutils does not provide a shell.** `uutils/coreutils` gives cross-platform
   `ls` / `cat` / `cp`, which is what the *resolver* needs, but a terminal panel

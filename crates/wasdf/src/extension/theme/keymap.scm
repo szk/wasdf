@@ -1,8 +1,7 @@
 (quote (
-    ;; The Color-in-panel editor (fg BarChart R/G/B + FG-nil toggle, bg
-    ;; BarChart R/G/B + BG-nil toggle, Bold/Italic/Underline toggles, and a
-    ;; live swatch) is cursor-follow: landing the file cursor on a custom
-    ;; theme's role entry auto-opens it (ThemeExtension::on_cursor_changed),
+    ;; The Color-in-panel editor (fg R/G/B + FG-nil toggle, bg R/G/B + BG-nil
+    ;; toggle, Bold/Italic/Underline toggles, and a live swatch) is
+    ;; cursor-follow: landing the file cursor on a theme's role entry opens it (ThemeExtension::on_cursor_changed),
     ;; hosted passively via Intent::HostFunctionForm — the file panel keeps
     ;; focus, so wasd keeps browsing the role list while hjkl edits the entry
     ;; currently under the cursor. No confirm/cancel: every edit writes

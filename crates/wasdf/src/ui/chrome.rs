@@ -27,11 +27,19 @@ const E: u8 = 4;
 const W: u8 = 8;
 
 /// Scroll state for a panel's right-border scrollbar.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollInfo {
     pub total: usize,
     pub viewport: usize,
     pub position: usize,
+}
+
+/// One right-border scrollbar, beside `rows` of the panel's inner area
+/// (`None` = the whole track).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrollSpan {
+    pub rows: Option<std::ops::Range<u16>>,
+    pub info: ScrollInfo,
 }
 
 /// The glyphs used to draw a panel's right-border scrollbar, configurable under
@@ -69,7 +77,13 @@ pub struct PanelFrame {
     pub bracket: bool,
     pub info: Option<String>,
     pub focused: bool,
-    pub scroll: Option<ScrollInfo>,
+    /// Right-border scrollbars: one for the whole track, or one per scroll
+    /// area of a form, each beside its own rows (doc/UI.md, Borders and
+    /// Scrollbars).
+    pub scrolls: Vec<ScrollSpan>,
+    /// Inner rows (0 = the first content row) crossed by a horizontal rule
+    /// that joins both side borders (`├───┤`) — section dividers of a form.
+    pub rules: Vec<u16>,
     /// When true, the panel has no bottom border: the side borders run down
     /// through its last row (a content row, not a separator) and stop there
     /// with no closing line or corners — see doc/UI.md, where the file
@@ -90,7 +104,8 @@ impl PanelFrame {
             bracket: true,
             info: None,
             focused: false,
-            scroll: None,
+            scrolls: Vec::new(),
+            rules: Vec::new(),
             open_bottom: false,
             open_left: false,
         }
@@ -114,7 +129,15 @@ impl PanelFrame {
         self
     }
     pub fn scroll(mut self, s: ScrollInfo) -> Self {
-        self.scroll = Some(s);
+        self.scrolls.push(ScrollSpan { rows: None, info: s });
+        self
+    }
+    pub fn scroll_span(mut self, span: ScrollSpan) -> Self {
+        self.scrolls.push(span);
+        self
+    }
+    pub fn rules(mut self, rows: Vec<u16>) -> Self {
+        self.rules = rows;
         self
     }
     pub fn open_bottom(mut self, v: bool) -> Self {
@@ -278,6 +301,16 @@ pub fn render(
                 put(x0, y, N | S);
             }
             put(x1, y, N | S);
+        }
+        for &ry in &p.rules {
+            let y = y0 + 1 + ry;
+            if y >= y1 + u16::from(p.open_bottom) {
+                continue;
+            }
+            for x in x0..=x1 {
+                let bits = if x == x0 && !p.open_left { E } else if x == x1 { W } else { E | W };
+                put(x, y, bits);
+            }
         }
         if p.open_left {
             put(x0, y0, E);
@@ -487,17 +520,22 @@ pub fn render(
     }
 
     // Right-border scrollbars (track + thumb only; no arrows).
-    for p in panels {
-        let Some(s) = p.scroll else { continue };
+    for (p, span) in panels.iter().flat_map(|p| p.scrolls.iter().map(move |s| (p, s))) {
         if p.rect.width < 2 || p.rect.height < 3 {
             continue;
         }
+        let s = span.info;
         let track_h = if p.open_bottom { p.rect.height - 1 } else { p.rect.height - 2 };
+        let rows = span.rows.clone().unwrap_or(0..track_h);
+        let (top, end) = (rows.start.min(track_h), rows.end.min(track_h));
+        if top >= end {
+            continue;
+        }
         let track = Rect {
             x: p.rect.x + p.rect.width - 1,
-            y: p.rect.y + 1,
+            y: p.rect.y + 1 + top,
             width: 1,
-            height: track_h,
+            height: end - top,
         };
         let style = theme.style(Role::Border);
 
@@ -512,6 +550,7 @@ pub fn render(
                     cell.set_style(style);
                 }
             }
+            restore_junctions(frame, track, &mask, area, border_style);
             continue;
         }
 
@@ -534,6 +573,64 @@ pub fn render(
             .track_symbol(Some(rail))
             .thumb_symbol(thumb)
             .style(style);
+        // A live bar keeps its whole column, over a neighbour's divider
+        // junction too: a bar cut at every divider reads as two bars.
         frame.render_stateful_widget(bar, track, &mut state);
+    }
+}
+
+/// Put back the junctions a disabled scrollbar painted over: its column is a
+/// border another panel's divider may meet (the file panel's right edge is
+/// the function panel's left one), and with no bar to show, it is a border.
+fn restore_junctions(frame: &mut Frame, track: Rect, mask: &[u8], area: Rect, border_style: &str) {
+    let w = area.width as usize;
+    let buf = frame.buffer_mut();
+    for y in track.y..track.y + track.height {
+        let (cx, cy) = ((track.x - area.x) as usize, (y - area.y) as usize);
+        let m = mask.get(cy * w + cx).copied().unwrap_or(0);
+        if m & (E | W) == 0 {
+            continue;
+        }
+        if let Some(cell) = buf.cell_mut((track.x, y)) {
+            cell.set_char(glyph(m, border_style));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    /// A divider joins both side borders, and a bar given rows sits beside
+    /// those rows only — the rest of the right border stays a plain line.
+    #[test]
+    fn a_rule_joins_the_borders_and_a_span_bar_stays_beside_its_rows() {
+        let mut term = Terminal::new(TestBackend::new(8, 10)).unwrap();
+        let panel = PanelFrame::new(Rect::new(0, 0, 8, 10))
+            .rules(vec![1])
+            .scroll_span(ScrollSpan { rows: Some(2..5), info: ScrollInfo { total: 30, viewport: 3, position: 0 } });
+        term.draw(|f| render(f, &[panel], &[], "single", &ScrollbarChars::default(), &Theme::default())).unwrap();
+        let buf = term.backend().buffer().clone();
+        let at = |x: u16, y: u16| buf[(x, y)].symbol().to_string();
+        // Inner row r is screen row r + 1.
+        assert_eq!((at(0, 2), at(3, 2), at(7, 2)), ("├".into(), "─".into(), "┤".into()));
+        assert_eq!(at(7, 3), "█", "the thumb starts at the span's first row");
+        assert_eq!((at(7, 1), at(7, 7)), ("│".into(), "│".into()), "outside the span: plain border");
+    }
+
+    /// A neighbour's live scrollbar down the shared edge runs unbroken past
+    /// the divider; with nothing to scroll, the edge is a border and keeps `├`.
+    #[test]
+    fn a_neighbours_live_scrollbar_runs_past_the_divider() {
+        let at_divider = |total| {
+            let mut term = Terminal::new(TestBackend::new(12, 8)).unwrap();
+            let left = PanelFrame::new(Rect::new(0, 0, 5, 8)).scroll(ScrollInfo { total, viewport: 6, position: 0 });
+            let right = PanelFrame::new(Rect::new(4, 0, 8, 8)).rules(vec![2]);
+            term.draw(|f| render(f, &[left, right], &[], "single", &ScrollbarChars::default(), &Theme::default())).unwrap();
+            term.backend().buffer()[(4, 3)].symbol().to_string()
+        };
+        assert_eq!(at_divider(7), "█", "the thumb is not cut by the junction");
+        assert_eq!(at_divider(6), "├");
     }
 }

@@ -144,8 +144,11 @@ fn run_plan(
             match vfs.list(path, *show_hidden) {
                 Ok(entries) => {
                     let trail = vfs.trail(path);
-                    (AsyncStatus::Ok, Payload::Entries { path: path.clone(), entries, trail })
+                    let up = vfs.up(path);
+                    (AsyncStatus::Ok, Payload::Entries { path: path.clone(), entries, trail, up })
                 }
+                // A provider's reason names what failed itself.
+                Err(e) if crate::vfs::is_virtual(path) => (AsyncStatus::Failed(e.to_string()), Payload::None),
                 Err(e) => (AsyncStatus::Failed(format!("read {}: {e}", path.display())), Payload::None),
             }
         }
@@ -172,7 +175,7 @@ fn run_plan(
             // so the kernel routes it to `owner`'s `accept_content` with no
             // new plumbing.
             match owner {
-                None => (AsyncStatus::Ok, Payload::Entries { path: root.clone(), entries, trail: Vec::new() }),
+                None => (AsyncStatus::Ok, Payload::Entries { path: root.clone(), entries, trail: Vec::new(), up: None }),
                 Some(owner) => (
                     AsyncStatus::Ok,
                     Payload::Read { owner: owner.clone(), path: root.clone(), result: Content::Dir { entries } },
@@ -187,6 +190,9 @@ fn run_plan(
             }
             Err(e) => (AsyncStatus::Failed(e), Payload::None),
         },
+        Plan::RunBackground { argv, label } => {
+            (AsyncStatus::Ok, Payload::OpDone(crate::exec::run_background(label, argv, cwd)))
+        }
         Plan::Execute { argv } => {
             let out = crate::exec::run_captured(argv, cwd);
             (AsyncStatus::Ok, Payload::Exec(out))
@@ -290,11 +296,23 @@ fn read_content(owner: &str, path: &std::path::Path, offset: u64, vfs: &Vfs) -> 
             // Virtual directory: list via VFS.
             match vfs.list(path, true) {
                 Ok(entries) => Content::Dir { entries },
+                // A provider's leaf (an archive member): nothing to show.
+                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                    Content::Bytes { offset, bytes: Vec::new(), eof: true }
+                }
                 Err(e) => return (AsyncStatus::Failed(format!("{e}")), Payload::None),
             }
         } else {
             // Virtual leaf: empty-EOF so preview is a no-op.
             Content::Bytes { offset, bytes: Vec::new(), eof: true }
+        }
+    } else if let Some(dir) = vfs.open_as_dir(path) {
+        // A file listed as a directory (an archive). When it cannot be listed
+        // the provider's reason is the content, so it stays on screen while
+        // the cursor is there.
+        match vfs.list(&dir, true) {
+            Ok(entries) => Content::Dir { entries },
+            Err(e) => Content::Bytes { offset: 0, bytes: e.to_string().into_bytes(), eof: true },
         }
     } else if path.is_dir() {
         match crate::fs::read_directory(path, true) {
@@ -363,10 +381,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file a provider opens as a directory reads as that listing; when the
+    /// provider cannot list it, its reason is the content.
     #[test]
-    fn max_results_caps_the_walk_not_just_a_hardcoded_constant() {
-        // @/settings/Matcher/max-results (MatcherConfig::max_results) bounds the
-        // raw fs::walk itself, not a fixed constant.
+    fn a_file_opened_as_a_directory_reads_as_its_listing_or_the_reason() {
+        struct Opens(bool);
+        impl crate::vfs::VfsProvider for Opens {
+            fn mount(&self) -> &str {
+                "opens"
+            }
+            fn list(&self, _: &std::path::Path) -> std::io::Result<Vec<Entry>> {
+                if self.0 {
+                    Ok(vec![Entry::virtual_leaf("@/opens/x/m".into(), "m".into())])
+                } else {
+                    Err(std::io::Error::other("tool not available"))
+                }
+            }
+            fn open_as_dir(&self, f: &std::path::Path) -> Option<PathBuf> {
+                f.ends_with("needle.txt").then(|| PathBuf::from("@/opens/x"))
+            }
+        }
+        let dir = scratch_dir("opens");
+        for (ok, expect) in [(true, "m"), (false, "tool not available")] {
+            let mut vfs = Vfs::default();
+            vfs.extend([Box::new(Opens(ok)) as Box<dyn crate::vfs::VfsProvider>]);
+            let (_, payload) = read_content("preview", &dir.join("needle.txt"), 0, &vfs);
+            let Payload::Read { result, .. } = payload else { panic!() };
+            match result {
+                Content::Dir { entries } => assert_eq!(entries[0].name, expect),
+                Content::Bytes { bytes, .. } => assert_eq!(String::from_utf8_lossy(&bytes), expect),
+                other => panic!("{other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_configured_max_results_caps_the_walk() {
         let dir = scratch_dir("cap");
         let plan = Plan::Search { root: dir.clone(), query: "".into(), show_hidden: false, owner: None };
         let cfg = MatcherConfig { max_results: 1, ..MatcherConfig::default() };

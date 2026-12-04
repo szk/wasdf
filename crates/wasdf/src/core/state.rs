@@ -53,6 +53,10 @@ pub struct Entry {
     /// this as `Intent::Extension` without interpreting it. `None` for all
     /// real-FS entries and for virtual directory nodes.
     pub activation: Option<ExtensionIntent>,
+    /// The virtual directory this real file opens as (an archive's listing),
+    /// set where the listing is read (`Vfs::open_as_dir`). Entering the entry
+    /// enters that directory; everything else treats it as the file it is.
+    pub opens_as: Option<PathBuf>,
 }
 
 impl Entry {
@@ -78,6 +82,7 @@ impl Entry {
             accessed: None,
             symlink_target: None,
             activation: None,
+            opens_as: None,
         }
     }
 
@@ -99,6 +104,7 @@ impl Entry {
             accessed: None,
             symlink_target: None,
             activation: None,
+            opens_as: None,
         }
     }
 }
@@ -210,6 +216,8 @@ pub struct FunctionInput {
     /// "filter" / "prompt" / "builder-edit"). Core never interprets it.
     pub purpose: String,
     pub multiline: bool,
+    /// What the input is for, shown keyless on the help row.
+    pub hint: String,
 }
 
 /// Less-style incremental search over the text/hex content. Reducer-managed.
@@ -380,6 +388,14 @@ pub struct FilterFrame {
 /// matches, so an unbounded stack would only bound memory, not usefulness).
 pub const MAX_FILTER_DEPTH: usize = 5;
 
+/// Where a navigation left from: the directory, its way up, and the cursor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameFrom {
+    pub cwd: PathBuf,
+    pub up: Option<(PathBuf, PathBuf)>,
+    pub cursor: usize,
+}
+
 /// The whole behavior-affecting application state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppState {
@@ -388,6 +404,12 @@ pub struct AppState {
     /// The nav panel's ancestor columns for `cwd`, root first, read with the
     /// listing (doc/ARCHITECTURE.md, Render Contract).
     pub trail: Vec<TrailColumn>,
+    /// Where leaving `cwd` upward goes and the entry to land on, when not its
+    /// lexical parent — read with the listing (`Vfs::up`).
+    pub up: Option<(PathBuf, PathBuf)>,
+    /// The directory entered from, until the new listing arrives: a listing
+    /// that fails to read puts the cursor back there.
+    pub came_from: Option<CameFrom>,
     pub cursor: usize,
     pub selection: HashSet<PathBuf>,
     pub show_hidden: bool,
@@ -459,6 +481,8 @@ impl AppState {
             cwd,
             entries: Vec::new(),
             trail: Vec::new(),
+            up: None,
+            came_from: None,
             cursor: 0,
             selection: HashSet::new(),
             show_hidden: false,

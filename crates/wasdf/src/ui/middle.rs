@@ -341,7 +341,7 @@ fn entry_cell_style(
     extensions: &ExtensionRegistry,
     theme: &Theme,
 ) -> Style {
-    let mut style = Style::default();
+    let mut style = theme.style(Role::Entry);
     if let Some(ext_style) = extensions.entry_style(e, theme) {
         style = ext_style;
     } else if e.is_dir {
@@ -354,14 +354,11 @@ fn entry_cell_style(
         // subdued otherwise (doc/UI.md). Bold from the entry kind above
         // (e.g. a bold directory) is kept; the cursor role can add bold
         // of its own without clearing it.
-        let role = if focused { Role::CursorActive } else { Role::Cursor };
-        let cursor = theme.style(role);
+        let cursor = theme.cursor(focused);
         if let (Some(fg), Some(bg)) = (cursor.fg, cursor.bg) {
             style = style.fg(fg).bg(bg);
         }
-        if theme.bold(role) {
-            style = style.add_modifier(Modifier::BOLD);
-        }
+        style = style.add_modifier(cursor.add_modifier);
     }
     style
 }
@@ -858,6 +855,7 @@ fn render_candidate_sheet(
     navigate: bool,
     scroll: &mut ScrollMemory,
     panels: &mut Vec<PanelFrame>,
+    theme: &Theme,
 ) {
     const GAP: usize = 3;
     let inner = area.inner();
@@ -870,7 +868,7 @@ fn render_candidate_sheet(
     let h = inner.height as usize;
     let cursor = sel.selected.min(n.saturating_sub(1));
     scroll.candidates = if n == 0 { 0 } else { follow_cursor(scroll.candidates, cursor % rows, h, rows) };
-    let cursor_style = Style::default().add_modifier(if navigate { Modifier::REVERSED } else { Modifier::UNDERLINED });
+    let cursor_style = theme.cursor(navigate);
     let lines: Vec<Line> = (scroll.candidates..(scroll.candidates + h).min(rows))
         .map(|r| {
             let mut spans = Vec::new();
@@ -927,7 +925,7 @@ pub fn render_select_candidates(
     // the panel's width in columns.
     let sheet = matches!(state.mode(), crate::core::Mode::Select(s) if matches!(s.input, crate::core::SelectInput::None));
     if sheet {
-        render_candidate_sheet(frame, area, sel, navigate, scroll, panels);
+        render_candidate_sheet(frame, area, sel, navigate, scroll, panels, theme);
         return;
     }
     // One column: the reducer steps it with the grid rule like any other.
@@ -940,15 +938,9 @@ pub fn render_select_candidates(
         .map(|(i, c)| {
             let cur = i == sel.selected;
             let mark = if sel.marks.contains(&c.label) { "*" } else { " " };
-            let mut style = Style::default();
-            if cur {
-                // The list is focused in the Navigate phase → reverse; else underline.
-                style = style.add_modifier(if navigate {
-                    Modifier::REVERSED
-                } else {
-                    Modifier::UNDERLINED
-                });
-            }
+            // The list has focus in the Navigate phase: the active cursor
+            // then, the subdued one while the input holds the keys.
+            let style = if cur { theme.cursor(navigate) } else { Style::default() };
             ListItem::new(Line::from(Span::styled(format!("{mark}{}", c.label), style)))
         })
         .collect();
@@ -1008,7 +1000,26 @@ mod tests {
             accessed: None,
             symlink_target: None,
             activation: None,
+            opens_as: None,
         }
+    }
+
+    /// A plain file wears the theme's `entry` role, and the cursor adds every
+    /// modifier its role carries (not only bold) on top of the entry's own.
+    #[test]
+    fn entry_cells_wear_the_entry_role_and_the_cursor_its_full_style() {
+        use ratatui::style::Color;
+        let mut theme = Theme::default();
+        theme.set_fg(Role::Entry, Color::Rgb(255, 0, 0));
+        theme.set_underline(Role::CursorActive, true);
+        theme.set_italic(Role::CursorActive, true);
+        let ext = ExtensionRegistry::default();
+        let e = entry("a.txt", 1);
+        let plain = entry_cell_style(&e, 0, 9, true, &ext, &theme);
+        assert_eq!(plain.fg, Some(Color::Rgb(255, 0, 0)));
+        let cur = entry_cell_style(&e, 0, 0, true, &ext, &theme);
+        assert!(cur.add_modifier.contains(Modifier::UNDERLINED | Modifier::ITALIC));
+        assert_eq!(cur.bg, theme.style(Role::CursorActive).bg);
     }
 
     fn line_text(l: &Line) -> String {

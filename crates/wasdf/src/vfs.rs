@@ -71,6 +71,26 @@ pub trait VfsProvider: Send + Sync {
     /// List the children of virtual directory `path`. Each child is either a
     /// subtree (`is_dir = true`) or a leaf (`is_dir = false, activation = Some`).
     fn list(&self, path: &Path) -> io::Result<Vec<Entry>>;
+
+    /// A real file this provider opens as a directory (an archive), as the
+    /// virtual path that lists it. Decided by name only: it runs for every
+    /// file of every real listing.
+    fn open_as_dir(&self, _file: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    /// Whether the mount is listed at `@`. A mount reached only through
+    /// `open_as_dir` or a settings screen says `false`.
+    fn at_root(&self) -> bool {
+        true
+    }
+
+    /// Where leaving virtual directory `path` upward goes, and the entry to
+    /// land on there, when that is not its lexical parent (an archive's top
+    /// leads back to the real directory holding it).
+    fn up(&self, _path: &Path) -> Option<(PathBuf, PathBuf)> {
+        None
+    }
 }
 
 // ── Router ────────────────────────────────────────────────────────────────────
@@ -91,6 +111,16 @@ impl Vfs {
 
     fn find(&self, mount: &str) -> Option<&dyn VfsProvider> {
         self.providers.iter().find(|p| p.mount() == mount).map(|p| p.as_ref())
+    }
+
+    /// The virtual directory real `file` opens as: the first provider's answer.
+    pub fn open_as_dir(&self, file: &Path) -> Option<PathBuf> {
+        self.providers.iter().find_map(|p| p.open_as_dir(file))
+    }
+
+    /// The owning provider's `up` for virtual `path`.
+    pub fn up(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        mount_of(path).and_then(|m| self.find(m)).and_then(|p| p.up(path))
     }
 
     /// The nav panel's ancestor columns for `path`, root first: at each level
@@ -123,6 +153,7 @@ impl Vfs {
     fn root_listing(&self) -> Vec<Entry> {
         self.providers
             .iter()
+            .filter(|p| p.at_root())
             .map(|p| {
                 let mount = p.mount();
                 let display = mount.to_uppercase();
@@ -155,7 +186,11 @@ impl Vfs {
                 )),
             }
         } else {
-            crate::fs::read_directory(path, show_hidden)
+            let mut entries = crate::fs::read_directory(path, show_hidden)?;
+            for e in entries.iter_mut().filter(|e| !e.is_dir) {
+                e.opens_as = self.open_as_dir(&e.path);
+            }
+            Ok(entries)
         }
     }
 }
@@ -197,19 +232,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pathbuf_parent_climbs_virtual_paths_lexically() {
-        // PathBuf::parent() is pure lexical, no I/O — virtual paths climb correctly.
-        let p = PathBuf::from("@/settings/display");
-        assert_eq!(p.parent(), Some(Path::new("@/settings")));
-        let p2 = PathBuf::from("@/settings");
-        assert_eq!(p2.parent(), Some(Path::new("@")));
-        // "@".parent() is Some("") — the empty relative path, not None.
-        let root = PathBuf::from("@");
-        let parent = root.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        assert!(parent.as_os_str().is_empty(), "parent of @ is the empty path");
-    }
-
-    #[test]
     fn a_virtual_listing_puts_directories_first_and_keeps_the_providers_order() {
         struct Mixed;
         impl VfsProvider for Mixed {
@@ -228,25 +250,26 @@ mod tests {
         assert_eq!(names, ["Zeta", "Beta", "about", "Alpha"]);
     }
 
+    /// A mount that says `at_root() == false` is reachable but not listed at `@`.
     #[test]
-    fn vfs_routes_real_paths_to_filesystem() {
-        let vfs = Vfs::default();
-        // A real directory: routes to the real FS (must succeed).
-        let entries = vfs.list(Path::new("/tmp"), false).unwrap();
-        // /tmp always exists on Unix; entries may be empty but must not error.
-        let _ = entries;
-    }
-
-    /// A minimal extra provider standing in for any extension-owned mount, so
-    /// capitalization is proven generic rather than tied to a specific one.
-    struct DummyProvider;
-    impl VfsProvider for DummyProvider {
-        fn mount(&self) -> &str {
-            "widgets"
+    fn a_mount_off_the_root_is_not_listed_there() {
+        struct Hidden;
+        impl VfsProvider for Hidden {
+            fn mount(&self) -> &str {
+                "hidden"
+            }
+            fn list(&self, _path: &Path) -> io::Result<Vec<Entry>> {
+                Ok(Vec::new())
+            }
+            fn at_root(&self) -> bool {
+                false
+            }
         }
-        fn list(&self, _path: &Path) -> io::Result<Vec<Entry>> {
-            Ok(Vec::new())
-        }
+        let mut vfs = Vfs::default();
+        vfs.extend(defaults());
+        vfs.extend([Box::new(Hidden) as Box<dyn VfsProvider>]);
+        let root: Vec<String> = vfs.list(&vfs_root(), false).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(root, ["FILESYSTEM"]);
+        assert!(vfs.list(&vfs_root().join("hidden"), false).is_ok());
     }
-
 }

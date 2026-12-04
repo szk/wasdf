@@ -163,6 +163,10 @@ pub enum Intent {
     Open { path: PathBuf },
     Edit { path: PathBuf },
     Execute { argv: Vec<String> },
+    /// Run argv in the background and report through a notice (success or
+    /// the first stderr line), like a resolver op — a command line the user
+    /// edited in a builder.
+    RunBackground { argv: Vec<String>, label: String },
 
     // Initiators (expanded by the File mode handler)
     DeleteSelected,
@@ -219,7 +223,9 @@ pub enum Intent {
     /// `InputKind::List`'s row editing uses, adapted for free text instead of
     /// discrete rows). `purpose` stays fully opaque to core either way — only
     /// this flag is structurally interpreted, not the tag string itself.
-    BeginInput { purpose: String, seed: String, multiline: bool },
+    /// `hint` says what the input is for; the help row shows it while the
+    /// input holds the keys (doc/HELP.md).
+    BeginInput { purpose: String, seed: String, multiline: bool, hint: String },
 
     // Function-panel scroll
     ScrollUp,

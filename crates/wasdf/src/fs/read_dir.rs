@@ -47,7 +47,7 @@ pub fn make_entry_from(path: PathBuf, name: String, symlink_meta: Option<std::fs
         None => (false, 0, 0, 0, 0, None, None, None),
     };
     let (owner, group) = (names::user(uid), names::group(gid));
-    Entry { path, name, is_dir, is_symlink, size, mode, uid, gid, owner, group, modified, created, accessed, symlink_target, activation: None }
+    Entry { path, name, is_dir, is_symlink, size, mode, uid, gid, owner, group, modified, created, accessed, symlink_target, activation: None, opens_as: None }
 }
 
 /// User and group names by id, memoised for the process: a directory holds

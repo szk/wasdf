@@ -67,6 +67,7 @@ fn parse_candidate(c: &Datum) -> Result<Candidate, String> {
                 "dst" => ArgEl::Ph(Slot::Dst),
                 "path" => ArgEl::Ph(Slot::Path),
                 "paths" => ArgEl::Ph(Slot::Paths),
+                "names" => ArgEl::Ph(Slot::Names),
                 "opts" => ArgEl::Ph(Slot::Opts),
                 _ => ArgEl::Lit(s.clone()),
             }),

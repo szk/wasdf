@@ -8,15 +8,23 @@
 //! store validates it, the projections pick it up, and the Persister writes it
 //! to `custom.scm` (doc/SCHEME.md).
 
+use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::Frame;
+
 use crate::core::{
     AppState, ConfigWrite, Entry, ExtensionIntent, ExtensionValue, InputFormSpec, InputKind, Intent,
-    Mode, OptionKind, OptionStore, OptionValue, KEY_ITEM,
+    Mode, OptionKind, OptionStore, OptionValue, Role, KEY_ITEM,
 };
-use crate::extension::{About, Extension};
+use crate::extension::{About, Extension, FunctionRenderCtx};
+use crate::script::condition::Conditions;
 use crate::vfs::{vfs_root, VfsProvider};
 
 
@@ -31,9 +39,12 @@ use crate::vfs::{vfs_root, VfsProvider};
 /// Activation leaves carry `ExtensionIntent { extension: "<owner>", … }` so
 /// the normal dispatch routes them back to the extension that owns the node.
 pub trait SettingsNode: Send + Sync {
-    /// Where this node grafts: `(category, node-name)`, e.g. `("Display","Themes")`
+    /// Where this node grafts: `(category, node-name)`, e.g. `("Layout","Monitor")`
     /// for a core category, or `("lscolors","Palette")` to graft onto that
-    /// extension's own `@/settings/Extensions/lscolors` screen.
+    /// extension's own `@/settings/Extensions/lscolors` screen. An empty
+    /// node-name on an extension's screen (`("theme","")`) merges the node into
+    /// the screen itself: its root entries are listed there, and every path
+    /// below the screen that no named node claims is the node's.
     fn anchor(&self) -> (&str, &str);
     /// List the children of `path`, which is at or below
     /// `@/settings/<category>/<node>`. The node owns all entries at this
@@ -153,7 +164,7 @@ fn display_name(id: &str) -> String {
 fn option_leaf(path: PathBuf, key: &str, label: &str, value: &str) -> Entry {
     let mut e = Entry::virtual_leaf(path, format!("{label}: {value}"));
     e.activation = Some(ExtensionIntent {
-        extension: "settings".into(),
+        extension: ID.into(),
         intent: "edit".into(),
         data: ExtensionValue::String(key.to_string()),
     });
@@ -162,12 +173,12 @@ fn option_leaf(path: PathBuf, key: &str, label: &str, value: &str) -> Entry {
 
 impl VfsProvider for SettingsProvider {
     fn mount(&self) -> &str {
-        "settings"
+        ID
     }
 
     fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
         let os = &self.store.option_store;
-        let base = || vfs_root().join("settings");
+        let base = || vfs_root().join(ID);
         match (crate::vfs::tail_after_mount(path), node_name_for(path)) {
             // Root: the core categories, plus one "Extensions" dir grouping every
             // registered extension's own settings + About (dynamic).
@@ -205,10 +216,14 @@ impl VfsProvider for SettingsProvider {
             // to its own anchored nodes.
             (Some(cat), Some(id)) if cat.eq_ignore_ascii_case(EXTENSIONS_DIR) => {
                 if let Some(node_n) = ext_subnode_name_for(path) {
-                    let node = self.nodes.iter().find(|n| {
-                        let (nc, nn) = n.anchor();
-                        nc.eq_ignore_ascii_case(id) && nn.eq_ignore_ascii_case(node_n)
-                    });
+                    let node = self
+                        .nodes
+                        .iter()
+                        .find(|n| {
+                            let (nc, nn) = n.anchor();
+                            nc.eq_ignore_ascii_case(id) && !nn.is_empty() && nn.eq_ignore_ascii_case(node_n)
+                        })
+                        .or_else(|| self.nodes.iter().find(|n| n.anchor().0.eq_ignore_ascii_case(id) && n.anchor().1.is_empty()));
                     return match node {
                         Some(n) => n.list(path),
                         None => Err(io::Error::new(
@@ -221,6 +236,7 @@ impl VfsProvider for SettingsProvider {
                 let mut entries: Vec<Entry> = os
                     .options_for_owner(id)
                     .into_iter()
+                    .filter(|def| !self.nodes.iter().any(|n| n.owns_key(&def.key)))
                     .map(|def| {
                         let val = os.get_str(&def.key);
                         option_leaf(
@@ -234,7 +250,12 @@ impl VfsProvider for SettingsProvider {
                 // One virtual dir per node this extension grafted onto its own screen.
                 for node in &self.nodes {
                     let (nc, nn) = node.anchor();
-                    if nc.eq_ignore_ascii_case(id) {
+                    if !nc.eq_ignore_ascii_case(id) {
+                        continue;
+                    }
+                    if nn.is_empty() {
+                        entries.extend(node.list(path)?);
+                    } else {
                         entries.push(Entry::virtual_dir(base().join(EXTENSIONS_DIR).join(id).join(nn), nn.to_string()));
                     }
                 }
@@ -246,7 +267,7 @@ impl VfsProvider for SettingsProvider {
                         format!("Priority: {rank} of {total} (1 = highest)"),
                     );
                     e.activation = Some(ExtensionIntent {
-                        extension: "settings".into(),
+                        extension: ID.into(),
                         intent: "edit-priority".into(),
                         data: ExtensionValue::String(id.to_string()),
                     });
@@ -259,7 +280,13 @@ impl VfsProvider for SettingsProvider {
                         label.push_str(" — ");
                         label.push_str(&about.description);
                     }
-                    entries.push(Entry::virtual_leaf(base().join(EXTENSIONS_DIR).join(id).join("About"), label));
+                    let mut e = Entry::virtual_leaf(base().join(EXTENSIONS_DIR).join(id).join("About"), label);
+                    e.activation = Some(ExtensionIntent {
+                        extension: ID.into(),
+                        intent: "about".into(),
+                        data: ExtensionValue::String(about.name.clone()),
+                    });
+                    entries.push(e);
                 } else if entries.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
@@ -346,7 +373,7 @@ impl SettingsNode for MonitorNode {
     }
 
     fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
-        let base = vfs_root().join("settings").join("Layout").join("Monitor");
+        let base = vfs_root().join(ID).join("Layout").join("Monitor");
         let depth = path.components().count();
         // @/settings/Layout/Monitor → depth 4 (the metric dirs).
         if depth <= 4 {
@@ -377,7 +404,7 @@ impl SettingsNode for MonitorNode {
             let val = self.store.get_str(&key);
             let mut e = Entry::virtual_leaf(mbase.join(setting), format!("{}: {}", def.label, val));
             e.activation = Some(ExtensionIntent {
-                extension: "settings".into(),
+                extension: ID.into(),
                 intent: "edit".into(),
                 data: ExtensionValue::String(key),
             });
@@ -389,7 +416,33 @@ impl SettingsNode for MonitorNode {
 
 // ── SettingsExtension ─────────────────────────────────────────────────────────
 
+/// The leaf the cursor-follow editor shows: an option, or an extension's
+/// priority rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    Option(String),
+    Priority(String),
+    /// An extension's About leaf: the panel shows its name.
+    About(String),
+}
+
+const ID: &str = "settings";
+
+/// The editor's keys (doc/UI.md, `@/settings`): hjkl / HL pick and step the
+/// value under the cursor from either panel; the file panel keeps wasd.
+const KEYMAP_SCHEME: &str = r#"(quote (
+    (file file (
+        ("j" (ext "settings" "next") settings-editor-active "choose") ("k" (ext "settings" "prev") settings-editor-active "choose")
+        ("h" (ext "settings" "dec") settings-editor-active "value") ("l" (ext "settings" "inc") settings-editor-active "value")
+        ("H" (ext "settings" "dec-10") settings-editor-active) ("L" (ext "settings" "inc-10") settings-editor-active)))
+    (file function (
+        ("j" (ext "settings" "next") settings-editor-active "choose") ("k" (ext "settings" "prev") settings-editor-active "choose")
+        ("h" (ext "settings" "dec") settings-editor-active "value") ("l" (ext "settings" "inc") settings-editor-active "value")
+        ("H" (ext "settings" "dec-10") settings-editor-active) ("L" (ext "settings" "inc-10") settings-editor-active)))))"#;
+
 pub struct SettingsExtension {
+    /// What the cursor-follow editor in the function panel shows, if open.
+    editor: RefCell<Option<Target>>,
     store: Arc<SettingsStore>,
     nodes: Vec<Arc<dyn SettingsNode>>,
     /// The registered extensions (id + About), filled by the kernel once all
@@ -413,17 +466,179 @@ impl SettingsExtension {
         // monitor.* options), so it is grafted here rather than collected in kernel.
         let mut nodes = nodes;
         nodes.push(Arc::new(MonitorNode { store: store.option_store.clone() }));
-        SettingsExtension { store, nodes, ext_infos }
+        SettingsExtension { editor: RefCell::new(None), store, nodes, ext_infos }
+    }
+
+    /// The editable leaf under the cursor, if any: an option with a one-line
+    /// value (structured ones have their own nodes), or a Priority leaf.
+    fn target_of(&self, state: &AppState) -> Option<Target> {
+        let act = state.current_entry()?.activation.as_ref().filter(|a| a.extension == ID)?;
+        let arg = act.data.as_str()?.to_string();
+        match act.intent.as_str() {
+            "edit" => {
+                let def = self.store.option_store.def(&arg)?;
+                (!matches!(def.kind, OptionKind::Record(_) | OptionKind::Map(_))).then_some(Target::Option(arg))
+            }
+            "edit-priority" => Some(Target::Priority(arg)),
+            "about" => Some(Target::About(arg)),
+            _ => None,
+        }
+    }
+
+    /// `menu` when the editor shows a menu (Bool / Choice), else `number`.
+    fn menu_or(&self, menu: i64, number: i64) -> i64 {
+        let os = &self.store.option_store;
+        let is_menu = matches!(self.editor.borrow().as_ref(), Some(Target::Option(k))
+            if os.def(k).is_some_and(|d| matches!(d.kind, OptionKind::Bool | OptionKind::Choice(_))));
+        if is_menu { menu } else { number }
+    }
+
+    /// Step the shown value: `delta` rows down a menu (Bool / Choice), or
+    /// `delta` added to a number (Int / Priority). The write goes straight
+    /// through as a `Configure`, like every settings edit.
+    fn step(&self, delta: i64) -> Vec<Intent> {
+        let Some(target) = self.editor.borrow().clone() else { return Vec::new() };
+        let os = &self.store.option_store;
+        match target {
+            Target::About(_) => Vec::new(),
+            Target::Priority(id) => {
+                let ids = self.ranked_ids();
+                let Some(pos) = ids.iter().position(|i| *i == id) else { return Vec::new() };
+                let rank = (pos as i64 + 1 + delta).clamp(1, ids.len() as i64) as usize;
+                let mut items: Vec<String> = ids.into_iter().filter(|i| *i != id).collect();
+                items.insert(rank - 1, id);
+                vec![Intent::Configure(ConfigWrite::SetOrder { name: "extensions".into(), items })]
+            }
+            Target::Option(key) => {
+                let Some(def) = os.def(&key) else { return Vec::new() };
+                let value = match &def.kind {
+                    OptionKind::Bool => {
+                        let on = delta < 0;
+                        if os.get_bool(&key) == on {
+                            return Vec::new();
+                        }
+                        OptionValue::Bool(on)
+                    }
+                    OptionKind::Choice(opts) => {
+                        let cur = opts.iter().position(|o| *o == os.get_str(&key)).unwrap_or(0) as i64;
+                        let at = (cur + delta).clamp(0, opts.len() as i64 - 1) as usize;
+                        OptionValue::Text(opts[at].clone())
+                    }
+                    OptionKind::Int { min, max } => OptionValue::Int((os.get_i64(&key) + delta).clamp(*min, *max)),
+                    _ => return Vec::new(),
+                };
+                vec![Intent::Configure(ConfigWrite::SetOption { key, value })]
+            }
+        }
     }
 }
 
 impl Extension for SettingsExtension {
     fn id(&self) -> &str {
-        "settings"
+        ID
     }
 
     fn about(&self) -> crate::extension::About {
         crate::extension::About::new("Settings", "Browse and edit app + extension configuration under @/settings")
+    }
+
+    fn scheme_source(&self) -> Option<String> {
+        Some(KEYMAP_SCHEME.to_string())
+    }
+
+    fn register_conditions(&self, c: &mut Conditions) {
+        // An About leaf shows a name only: nothing for hjkl to change.
+        c.register(
+            "settings-editor-active",
+            Box::new(|s| {
+                s.function.form_owner.as_deref() == Some(ID)
+                    && !s.current_entry().and_then(|e| e.activation.as_ref()).is_some_and(|a| a.intent == "about")
+            }),
+        );
+    }
+
+    /// Cursor-follow: an editable leaf under the cursor shows its value in
+    /// the function panel (passively — the file panel keeps focus), where
+    /// hjkl pick it. The panel is taken only when free (or already ours), and
+    /// given back only while still ours.
+    fn on_cursor_changed(&self, state: &AppState) -> Vec<Intent> {
+        let owner = state.function.form_owner.as_deref();
+        match self.target_of(state) {
+            Some(t) => {
+                if owner.is_some_and(|o| o != ID) {
+                    return Vec::new();
+                }
+                *self.editor.borrow_mut() = Some(t);
+                if owner == Some(ID) { Vec::new() } else { vec![Intent::HostFunctionForm(Some(ID.into()))] }
+            }
+            None => {
+                let was_open = self.editor.borrow_mut().take().is_some();
+                if was_open && owner == Some(ID) { vec![Intent::HostFunctionForm(None)] } else { Vec::new() }
+            }
+        }
+    }
+
+    fn render_form(&self, frame: &mut Frame, inner: Rect, ctx: &FunctionRenderCtx) -> Option<String> {
+        let target = self.editor.borrow().clone()?;
+        let os = &self.store.option_store;
+        let theme = ctx.theme;
+        let muted = theme.style(Role::Muted);
+        let bright = theme.style(Role::Base).add_modifier(Modifier::BOLD);
+        let menu = |items: &[String], at: usize| -> Vec<Line<'static>> {
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    let style = if i == at { theme.cursor(ctx.focused) } else { theme.style(Role::Entry) };
+                    Line::from(Span::styled(format!(" {it} "), style))
+                })
+                .collect()
+        };
+        if let Target::About(name) = &target {
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(name.clone(), bright))), inner);
+            return Some("About".into());
+        }
+        let (title, mut lines, hint) = match &target {
+            Target::About(_) => return None,
+            Target::Priority(id) => {
+                let ids = self.ranked_ids();
+                let rank = ids.iter().position(|i| i == id).map_or(0, |p| p + 1);
+                let line = Line::from(vec![Span::styled(format!("{rank}"), bright), Span::styled(format!("  of {} (1 = highest)", ids.len()), muted)]);
+                (format!("{id} priority"), vec![line], "h/l or j/k ±1")
+            }
+            Target::Option(key) => {
+                let def = os.def(key)?;
+                let value = os.get_str(key);
+                match &def.kind {
+                    OptionKind::Bool => {
+                        let at = usize::from(!os.get_bool(key));
+                        (key.clone(), menu(&["on".into(), "off".into()], at), "j/k choose")
+                    }
+                    OptionKind::Choice(opts) => {
+                        let at = opts.iter().position(|o| *o == value).unwrap_or(0);
+                        // Keep the chosen row on screen in a short panel.
+                        let skip = at.saturating_sub((inner.height as usize).saturating_sub(2));
+                        let mut rows = menu(opts, at);
+                        rows.drain(..skip.min(rows.len()));
+                        (key.clone(), rows, "j/k choose")
+                    }
+                    OptionKind::Int { min, max } => {
+                        let line = Line::from(vec![Span::styled(value, bright), Span::styled(format!("  ({min}…{max})"), muted)]);
+                        (key.clone(), vec![line], "h/l or j/k ±1  H/L ±10")
+                    }
+                    OptionKind::List(_) => (
+                        key.clone(),
+                        os.get_list(key).into_iter().map(|v| Line::from(Span::styled(v, bright))).collect(),
+                        "Enter edit",
+                    ),
+                    _ => (key.clone(), vec![Line::from(Span::styled(value, bright))], "Enter edit"),
+                }
+            }
+        };
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(hint, muted)));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        Some(title)
     }
 
     fn vfs_providers(&self) -> Vec<Box<dyn VfsProvider>> {
@@ -432,13 +647,21 @@ impl Extension for SettingsExtension {
 
     fn handle_intent(&self, intent: &ExtensionIntent, _state: &AppState) -> Vec<Intent> {
         match intent.intent.as_str() {
+            // The editor's keys: j/k walk a menu down / up; a number grows
+            // with l / k and shrinks with h / j. Text and lists edit on Enter.
+            "next" => self.step(self.menu_or(1, -1)),
+            "prev" => self.step(self.menu_or(-1, 1)),
+            "dec" => self.step(self.menu_or(-1, -1)),
+            "inc" => self.step(1),
+            "dec-10" => self.step(self.menu_or(-1, -10)),
+            "inc-10" => self.step(self.menu_or(1, 10)),
             "edit" => {
                 let Some(key) = intent.data.as_str() else { return Vec::new() };
                 let os = &self.store.option_store;
                 let Some(def) = os.def(key) else { return Vec::new() };
 
                 let template = ExtensionIntent {
-                    extension: "settings".into(),
+                    extension: ID.into(),
                     intent: "set".into(),
                     data: ExtensionValue::Nil
                         .with("field", ExtensionValue::String(key.into())),
@@ -470,7 +693,7 @@ impl Extension for SettingsExtension {
                 let ids = self.ranked_ids();
                 let Some(pos) = ids.iter().position(|i| i == id) else { return Vec::new() };
                 let template = ExtensionIntent {
-                    extension: "settings".into(),
+                    extension: ID.into(),
                     intent: "set-priority".into(),
                     data: ExtensionValue::Nil.with("field", ExtensionValue::String(id.into())),
                 };
@@ -537,7 +760,7 @@ mod tests {
         }
 
         fn list(&self, _path: &Path) -> io::Result<Vec<Entry>> {
-            Ok(vec![Entry::virtual_leaf(vfs_root().join("settings").join("stub-leaf"), "stub-leaf".into())])
+            Ok(vec![Entry::virtual_leaf(vfs_root().join(ID).join("stub-leaf"), "stub-leaf".into())])
         }
     }
 
@@ -575,6 +798,50 @@ mod tests {
         entries.iter().map(|e| e.name.clone()).collect()
     }
 
+    /// The cursor on an option leaf shows it in the function panel, where
+    /// j/k walk a choice menu and h/l step a number — each step a Configure;
+    /// leaving the leaf gives the panel back.
+    #[test]
+    fn the_leaf_under_the_cursor_is_edited_in_the_panel_with_hjkl() {
+        let def = |key: &str, kind, default| OptionDef { key: key.into(), category: "Display".into(), label: key.into(), kind, default, owner: None };
+        let store = Arc::new(OptionStore::new(vec![
+            def("style", OptionKind::Choice(vec!["a".into(), "b".into()]), OptionValue::Text("a".into())),
+            def("n", OptionKind::Int { min: 1, max: 9 }, OptionValue::Int(5)),
+        ]));
+        let ext = SettingsExtension::new(store, vec![], Arc::default());
+        let provider = SettingsProvider::new(ext.store.clone(), vec![], Arc::default());
+        let mut state = AppState::new(vfs_root().join(ID).join("Display"));
+        state.entries = provider.list(&state.cwd).unwrap();
+        // The editor's keys do not read the state.
+        let idle = AppState::new(std::env::temp_dir());
+        let key = |k: &str| ext.handle_intent(&ExtensionIntent { extension: ID.into(), intent: k.into(), data: ExtensionValue::Nil }, &idle);
+        let set = |key: &str, value| vec![Intent::Configure(ConfigWrite::SetOption { key: key.into(), value })];
+
+        state.cursor = state.entries.iter().position(|e| e.name.starts_with("style")).unwrap();
+        assert_eq!(ext.on_cursor_changed(&state), vec![Intent::HostFunctionForm(Some(ID.into()))]);
+        state.function.form_owner = Some(ID.into());
+        assert_eq!(key("next"), set("style", OptionValue::Text("b".into())));
+        assert_eq!(key("prev"), set("style", OptionValue::Text("a".into())), "clamped at the top");
+
+        state.cursor = state.entries.iter().position(|e| e.name.starts_with("n:")).unwrap();
+        assert!(ext.on_cursor_changed(&state).is_empty(), "still ours: no re-host");
+        assert_eq!(key("inc"), set("n", OptionValue::Int(6)));
+        assert_eq!(key("dec-10"), set("n", OptionValue::Int(1)));
+
+        state.entries.clear();
+        assert_eq!(ext.on_cursor_changed(&state), vec![Intent::HostFunctionForm(None)]);
+
+        // An About leaf shows the extension's name; hjkl have nothing to change.
+        let mut about = Entry::virtual_leaf(vfs_root().join(ID).join("About"), "About: Theme".into());
+        about.activation = Some(ExtensionIntent { extension: ID.into(), intent: "about".into(), data: ExtensionValue::String("Theme".into()) });
+        state.entries = vec![about];
+        state.cursor = 0;
+        state.function.form_owner = None;
+        assert_eq!(ext.on_cursor_changed(&state), vec![Intent::HostFunctionForm(Some(ID.into()))]);
+        assert_eq!(*ext.editor.borrow(), Some(Target::About("Theme".into())));
+        assert!(key("inc").is_empty());
+    }
+
     #[test]
     fn a_confirmed_edit_is_a_typed_configure_and_a_bad_value_a_notice() {
         let store = Arc::new(OptionStore::new(vec![OptionDef {
@@ -590,7 +857,7 @@ mod tests {
             let data = ExtensionValue::Nil
                 .with("field", ExtensionValue::String("n".into()))
                 .with(KEY_ITEM, ExtensionValue::String(val.into()));
-            let intent = ExtensionIntent { extension: "settings".into(), intent: "set".into(), data };
+            let intent = ExtensionIntent { extension: ID.into(), intent: "set".into(), data };
             ext.handle_intent(&intent, &AppState::new(std::env::temp_dir()))
         };
         assert_eq!(

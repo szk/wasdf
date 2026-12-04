@@ -3,5 +3,6 @@
 //! public surface.
 
 mod extension;
+mod listing;
 
 pub use extension::ArchiveExtension;

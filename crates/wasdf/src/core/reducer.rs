@@ -89,6 +89,7 @@ impl Plan {
             Plan::Read { .. } => Purpose::Content,
             Plan::ResolveAndRun { .. } => Purpose::Resolver,
             Plan::Execute { .. } => Purpose::Execute,
+            Plan::RunBackground { .. } => Purpose::Resolver,
             Plan::Suspend { .. } => Purpose::Execute,
             Plan::EvalScheme { .. } => Purpose::Scheme,
         }
@@ -265,6 +266,7 @@ pub fn apply_intent(state: &mut AppState, intent: Intent, ctx: &dyn CommandLooku
             let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
             Effects::plan(Plan::Suspend { argv: vec![editor, path.to_string_lossy().into_owned()] })
         }
+        Intent::RunBackground { argv, label } => Effects::plan(Plan::RunBackground { argv, label }),
         Intent::Execute { argv } => {
             state.function.visible = true;
             state.function.sublayout = SubLayout::Exec;
@@ -385,10 +387,10 @@ pub fn apply_intent(state: &mut AppState, intent: Intent, ctx: &dyn CommandLooku
             }
             Effects::none()
         }
-        Intent::BeginInput { purpose, seed, multiline } => {
+        Intent::BeginInput { purpose, seed, multiline, hint } => {
             // Generic: open a function-panel text input for the current form owner.
             let caret = seed.len();
-            state.function.input = Some(crate::core::FunctionInput { query: seed, caret, purpose, multiline });
+            state.function.input = Some(crate::core::FunctionInput { query: seed, caret, purpose, multiline, hint });
             Effects::none()
         }
         Intent::LoadContent { owner, path, offset } => {
@@ -455,25 +457,18 @@ pub fn apply_intent(state: &mut AppState, intent: Intent, ctx: &dyn CommandLooku
             s.current = 0;
             // Borrow focus to the function panel while typing the query, so Enter
             // resolves to submit-search (function scope) rather than open-file
-            // (file scope). Submit/Cancel release it (R2.2).
+            // (file scope). Submit/Cancel release it.
             state.focused_panel = PANEL_FUNCTION.into();
             Effects::none()
         }
-        // Submit hands the query to the owning extension, which matches over its
-        // own content and returns the matches (+ a jump) as generic intents.
+        // The matches already follow the query as it is typed (`raw_key`);
+        // submit only closes the input, keeping them for n / p.
         Intent::FunctionSearchSubmit => {
             state.function.search.input_active = false;
             // Release focus to the file panel: jump mode is operated from the
-            // file list (n/p step matches), w/a/s/d resume browsing (R2.2).
+            // file list (n/p step matches), w/a/s/d resume browsing.
             state.focused_panel = PANEL_FILE.into();
-            match state.function.content_owner.clone() {
-                Some(owner) => Effects::emit(vec![Intent::Extension(crate::core::ExtensionIntent {
-                    extension: owner,
-                    intent: "search".into(),
-                    data: crate::core::ExtensionValue::String(state.function.search.query.clone()),
-                })]),
-                None => Effects::none(),
-            }
+            Effects::none()
         }
         Intent::SetSearchMatches(matches) => {
             state.function.search.current = 0;
@@ -495,6 +490,7 @@ pub fn apply_intent(state: &mut AppState, intent: Intent, ctx: &dyn CommandLooku
         }
         Intent::FunctionSearchCancel => {
             state.function.search.input_active = false;
+            state.function.search.matches.clear();
             state.focused_panel = PANEL_FILE.into();
             Effects::none()
         }
@@ -644,7 +640,7 @@ fn step_index(n: usize, rows: usize, cursor: usize, dir: Dir) -> Option<usize> {
 /// Move the focused entry cursor. In a Select it drives the results (below); in
 /// File mode it drives the file panel, whose grid walls carry directory
 /// semantics: left at the wall escapes to the parent, right at the Rows wall acts
-/// on the entry (R2.1) — a directory is entered, a file cycles the content panel.
+/// on the entry — a directory is entered, a file cycles the content panel.
 fn cursor_move(state: &mut AppState, dir: Dir) -> Effects {
     if state.input_form.is_some() {
         return input_form_move(state, dir);
@@ -662,7 +658,7 @@ fn cursor_move(state: &mut AppState, dir: Dir) -> Effects {
         Dir::Left => parent_dir(state),
         Dir::Right if state.list_layout == crate::core::ListLayout::Rows => {
             match state.current_entry() {
-                Some(e) if e.is_dir => enter_dir(state),
+                Some(e) if e.is_dir || e.opens_as.is_some() => enter_dir(state),
                 Some(_) => cycle_content(state),
                 None => Effects::none(),
             }
@@ -776,7 +772,7 @@ fn input_form_jump(state: &mut AppState, bottom: bool) -> Effects {
     Effects::none()
 }
 
-/// Cycle the content panel (R2.1): ensure the function panel is visible in the
+/// Cycle the content panel: ensure the function panel is visible in the
 /// Content sublayout, then cycle its width — never hiding, keeping the shared
 /// ratio on first open, and leaving focus on the file panel. Distinct from
 /// `cycle_function_panel` (the comma key), which hides and resets the ratio.
@@ -801,7 +797,8 @@ fn cycle_content(state: &mut AppState) -> Effects {
 /// Move into `path`: reset the cursor and selection, then read the new listing.
 /// The single landing shared by entering a child and escaping to the parent.
 fn enter_directory(state: &mut AppState, path: PathBuf) -> Effects {
-    state.cwd = path;
+    let left = std::mem::replace(&mut state.cwd, path);
+    state.came_from = Some(crate::core::state::CameFrom { cwd: left, up: state.up.take(), cursor: state.cursor });
     state.cursor = 0;
     state.selection.clear();
     read_dir_effect(state)
@@ -811,10 +808,10 @@ fn enter_dir(state: &mut AppState) -> Effects {
     let Some(entry) = state.current_entry() else {
         return Effects::none();
     };
-    if entry.is_dir {
-        enter_directory(state, entry.path.clone())
-    } else {
-        Effects::none()
+    match (entry.is_dir, entry.opens_as.clone()) {
+        (true, _) => enter_directory(state, entry.path.clone()),
+        (false, Some(dir)) => enter_directory(state, dir),
+        (false, None) => Effects::none(),
     }
 }
 
@@ -834,6 +831,10 @@ fn parent_dir(state: &mut AppState) -> Effects {
     if state.cwd == vfs::vfs_root() {
         return Effects::none();
     }
+    if let Some((dir, focus)) = state.up.clone() {
+        state.pending_focus = Some(focus);
+        return enter_directory(state, dir);
+    }
     if let Some(parent) = state.cwd.parent().map(PathBuf::from) {
         // Guard against the empty-path parent of a single-component relative path.
         if parent.as_os_str().is_empty() {
@@ -847,7 +848,7 @@ fn parent_dir(state: &mut AppState) -> Effects {
 }
 
 /// Activate the cursor entry (Enter): forward a declared virtual intent, enter
-/// the directory, or **open the file** via the resolver (R2.3). "d = look,
+/// the directory, or **open the file** via the resolver. "d = look,
 /// Enter = do."
 fn activate(state: &mut AppState) -> Effects {
     let Some(entry) = state.current_entry() else {
@@ -857,7 +858,7 @@ fn activate(state: &mut AppState) -> Effects {
     if let Some(ei) = entry.activation.clone() {
         return Effects::emit(vec![Intent::Extension(ei)]);
     }
-    if entry.is_dir {
+    if entry.is_dir || entry.opens_as.is_some() {
         enter_dir(state)
     } else {
         // Reuse the resolver Open path (empty path = cursor entry).
@@ -1152,6 +1153,19 @@ const HSCROLL_STEP: usize = 8;
 
 /// Move to the next/previous match (wrapping) and ask the layout to bring it
 /// into view.
+/// Hand the search query to the content owner, which matches over its own
+/// content and returns the matches (+ a jump) as generic intents.
+fn search_query(state: &AppState) -> Effects {
+    match state.function.content_owner.clone() {
+        Some(owner) => Effects::emit(vec![Intent::Extension(crate::core::ExtensionIntent {
+            extension: owner,
+            intent: "search".into(),
+            data: crate::core::ExtensionValue::String(state.function.search.query.clone()),
+        })]),
+        None => Effects::none(),
+    }
+}
+
 fn search_step(state: &mut AppState, forward: bool) {
     let n = state.function.search.matches.len();
     if n == 0 {
@@ -1213,7 +1227,7 @@ fn resolve_plan(request: ResolverRequest) -> Effects {
     Effects::plan(Plan::ResolveAndRun { request })
 }
 
-/// Apply a raw key to the generic function-panel input (§S2). Enter/Esc close it
+/// Apply a raw key to the generic function-panel input. Enter/Esc close it
 /// and hand the text (or a cancel) back to the `form_owner` as an extension intent
 /// tagged with the input's `purpose`; every other key edits the buffer generically.
 /// The reducer never interprets the text — that is the owning extension's job.
@@ -1267,8 +1281,10 @@ fn current_line_is_empty(text: &str, caret: usize) -> bool {
 /// priority when open; otherwise it edits the Select query and re-filters.
 fn raw_key(state: &mut AppState, key: Key) -> Effects {
     if state.function.search.input_active {
+        let before = state.function.search.query.clone();
         readline_query(&mut state.function.search.query, &mut state.function.search.caret, key);
-        return Effects::none();
+        // Incremental: every change of the query re-runs the search.
+        return if state.function.search.query == before { Effects::none() } else { search_query(state) };
     }
     // A picker without an input (the key list) has nothing to type into.
     if matches!(state.mode(), Mode::Select(spec) if matches!(spec.input, SelectInput::None)) {
@@ -1673,16 +1689,26 @@ fn subseq_score(hay: &str, needle: &[char]) -> Option<i64> {
 /// Consume an async result by (purpose, payload). Never branches per intent.
 pub fn apply_result(state: &mut AppState, result: AsyncResult) -> Effects {
     if let AsyncStatus::Failed(msg) = &result.status {
+        // A directory that cannot be listed is not entered.
+        if result.purpose == Purpose::Refresh
+            && let Some(from) = state.came_from.take()
+        {
+            state.cwd = from.cwd;
+            state.up = from.up;
+            state.cursor = from.cursor;
+        }
         return Effects::notice(Notice::error(msg.clone()));
     }
     if result.status != AsyncStatus::Ok {
         return Effects::none(); // Cancelled / StaleDiscarded: silent.
     }
     match (result.purpose, result.payload) {
-        (Purpose::Refresh, Payload::Entries { path, entries, trail }) => {
+        (Purpose::Refresh, Payload::Entries { path, entries, trail, up }) => {
             if path == state.cwd {
                 load_entries(state, entries);
                 state.trail = trail;
+                state.up = up;
+                state.came_from = None;
             }
             Effects::none()
         }
@@ -1764,13 +1790,31 @@ mod tests {
         }
     }
 
+    /// The panel search is incremental: each change of the query asks the
+    /// content owner for matches; submit only closes the input.
+    #[test]
+    fn the_panel_search_runs_on_every_keystroke() {
+        let mut s = AppState::new(std::env::temp_dir());
+        s.function.content_owner = Some("preview".into());
+        apply_intent(&mut s, Intent::FunctionSearchStart, &NoCommands);
+        let asked = |e: Effects| match e.intents.as_slice() {
+            [Intent::Extension(x)] if x.intent == "search" => x.data.as_str().map(str::to_string),
+            _ => None,
+        };
+        let key = |s: &mut AppState, c| apply_intent(s, Intent::RawKeyEvent(Key::plain(KeyCode::Char(c))), &NoCommands);
+        assert_eq!(asked(key(&mut s, 'a')), Some("a".into()));
+        assert_eq!(asked(key(&mut s, 'b')), Some("ab".into()));
+        assert!(apply_intent(&mut s, Intent::FunctionSearchSubmit, &NoCommands).intents.is_empty());
+        assert!(!s.function.search.input_active);
+    }
+
     #[test]
     fn multiline_function_input_enter_adds_a_line_then_blank_enter_submits() {
         let mut s = AppState::new(std::env::temp_dir());
         s.function.form_owner = Some("cmdop".into());
         apply_intent(
             &mut s,
-            Intent::BeginInput { purpose: "create-lines".into(), seed: String::new(), multiline: true },
+            Intent::BeginInput { purpose: "create-lines".into(), seed: String::new(), multiline: true, hint: String::new() },
             &NoCommands,
         );
 
@@ -1922,6 +1966,7 @@ mod tests {
                 accessed: None,
                 symlink_target: None,
                 activation: None,
+                opens_as: None,
             })
             .collect()
     }
@@ -1957,6 +2002,34 @@ mod tests {
         assert_eq!(s.cursor, 6);
     }
 
+    /// A file that opens as a directory is entered; its listing's `up` leads
+    /// back with the cursor on the file; a listing that fails is not entered.
+    #[test]
+    fn a_file_that_opens_as_a_directory_is_entered_and_left_through_up() {
+        use crate::core::{AsyncResult, AsyncStatus};
+        let listing = |path: &str, up: Option<(PathBuf, PathBuf)>, status| AsyncResult {
+            request_id: 0,
+            purpose: Purpose::Refresh,
+            mode_generation: 0,
+            status,
+            payload: Payload::Entries { path: PathBuf::from(path), entries: Vec::new(), trail: Vec::new(), up },
+        };
+        let mut s = AppState::new(PathBuf::from("/d"));
+        s.entries = file_entries(1);
+        s.entries[0].opens_as = Some(PathBuf::from("@/x/d/f0"));
+        mv(&mut s, Intent::Activate);
+        assert_eq!(s.cwd, PathBuf::from("@/x/d/f0"));
+        apply_result(&mut s, listing("@/x/d/f0", Some(("/d".into(), "/d/f0".into())), AsyncStatus::Ok));
+        mv(&mut s, Intent::CursorLeft);
+        assert_eq!((s.cwd.as_path(), s.pending_focus.as_deref()), (Path::new("/d"), Some(Path::new("/d/f0"))));
+
+        s.entries = file_entries(1);
+        s.entries[0].opens_as = Some(PathBuf::from("@/x/d/f0"));
+        mv(&mut s, Intent::Activate);
+        apply_result(&mut s, listing("@/x/d/f0", None, AsyncStatus::Failed("no tool".into())));
+        assert_eq!((s.cwd.as_path(), s.cursor), (Path::new("/d"), 0), "not entered, the cursor kept");
+    }
+
     #[test]
     fn left_edge_escapes_to_parent_all_layouts() {
         // Cursor in the leftmost column (col0) → CursorLeft goes to the parent.
@@ -1967,7 +2040,7 @@ mod tests {
         assert_eq!(s.pending_focus.as_deref(), Some(std::path::Path::new("/d")));
     }
 
-    // --- Revision 2: d shows content, Enter opens, search focus ----------------
+    // --- d shows content, Enter opens, search focus ---------------------------
 
     #[test]
     fn a_function_intent_never_focuses_a_hidden_function_panel() {

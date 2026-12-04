@@ -58,7 +58,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     /// The `[楳図かずお]` title: each character advances by its own width, so a
-    /// wide one is never overwritten by the next (it used to lose every other).
+    /// wide one is never overwritten by the next.
     #[test]
     fn wide_characters_placed_one_by_one_keep_every_character() {
         let s = "[楳図かずお] わたし";

@@ -205,6 +205,8 @@ pub enum CmdToken {
     Opts,
     Src,
     Paths,
+    /// The targets relative to the working directory (`Slot::Names`).
+    Names,
     Dst,
     Path,
 }

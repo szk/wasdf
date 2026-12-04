@@ -24,8 +24,13 @@ use crate::ui::UiManager;
 
 const REDISPATCH_CAP: u32 = 32;
 
+/// How often the file panel's directory is re-read.
+const LISTING_REREAD: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub struct App {
     pub state: AppState,
+    /// When the file panel's directory was last asked for (the 1 s re-read).
+    listed_at: std::time::Instant,
     pub keymap: KeymapRegistry,
     pub conditions: Conditions,
     pub commands: CommandRegistry,
@@ -145,8 +150,8 @@ impl App {
 
         // Collect SettingsNode contributions from theme_ext and every bundled
         // extension (e.g. lscolors' Palette, grafted onto its own screen) before
-        // building settings_ext (plan §11 choice (b): no interior mutability
-        // needed). `&bundled_exts` since the vec is still needed below to
+        // building settings_ext, so it needs no interior mutability.
+        // `&bundled_exts` since the vec is still needed below to
         // register the extensions themselves.
         let settings_nodes: Vec<std::sync::Arc<dyn extension::settings::SettingsNode>> = {
             let mut nodes = theme_ext.settings_nodes();
@@ -172,7 +177,18 @@ impl App {
         // ids at the end of construction (for `cmdop.runner`).
         let extension_ids: Arc<std::sync::OnceLock<Vec<String>>> = Arc::default();
         let mut extensions = ExtensionRegistry::new();
-        extensions.register(Box::new(super::cmdop::CmdOp::new(extension_ids.clone())));
+        let cmdop = super::cmdop::CmdOp::new(extension_ids.clone());
+        cmdop.register_conditions(&mut conditions);
+        extensions.register(Box::new(cmdop));
+
+        // Theme first: with no `extensions` order of the user's, registration
+        // order is the priority, and the theme screen heads the settings list.
+        keymap.extend_owned(theme_ext.id(), theme_ext.keymaps());
+        keymap.extend_owned(theme_ext.id(), defaults::extension_keymap(&theme_ext));
+        commands.extend(theme_ext.commands());
+        resolver.extend(theme_ext.resolver_entries());
+        theme_ext.register_conditions(&mut conditions);
+        extensions.register(Box::new(theme_ext));
 
         // Register bundled extensions: keymaps, commands, resolver entries,
         // conditions. The only place bundled extensions are named is the facade.
@@ -185,11 +201,8 @@ impl App {
             ext.register_conditions(&mut conditions);
             extensions.register(ext);
         }
-        // Settings and theme registered separately (they need shared Arcs built
-        // above). Settings is registered before optional extensions so its ID
-        // wins any collision from an optional extension with the same name.
-        // Theme still needs the same keymap/command/resolver/condition wiring
-        // the bundled_exts loop above gives every other bundled extension.
+        // Settings is registered before optional extensions so its ID wins any
+        // collision from an optional extension with the same name.
         vfs.extend(settings_ext.vfs_providers());
         // @/messages: the diagnostic log every messages::log call above and
         // below has been writing into (a kernel service, not an extension —
@@ -198,13 +211,9 @@ impl App {
             crate::services::messages::global().clone(),
             store.clone(),
         )) as Box<dyn crate::vfs::VfsProvider>]);
+        keymap.extend_owned(settings_ext.id(), defaults::extension_keymap(&settings_ext));
+        settings_ext.register_conditions(&mut conditions);
         extensions.register(Box::new(settings_ext));
-        keymap.extend_owned(theme_ext.id(), theme_ext.keymaps());
-        keymap.extend_owned(theme_ext.id(), defaults::extension_keymap(&theme_ext));
-        commands.extend(theme_ext.commands());
-        resolver.extend(theme_ext.resolver_entries());
-        theme_ext.register_conditions(&mut conditions);
-        extensions.register(Box::new(theme_ext));
 
         // Optional (dynamically loaded) extensions: in file-name order; an id
         // collision disables the later one.
@@ -325,6 +334,7 @@ impl App {
         let ui = UiManager::new();
 
         let mut app = App {
+            listed_at: std::time::Instant::now(),
             state,
             keymap,
             conditions,
@@ -650,6 +660,23 @@ impl App {
         for i in intents {
             self.dispatch_depth(i, false, 0);
         }
+        self.reread_listing_if_due();
+    }
+
+    /// Re-read the file panel's directory once a second (async, like any
+    /// ReadDir), so files created or removed outside wasdf show up; the cursor
+    /// stays on its entry and the selection keeps what still exists. Not while
+    /// a filter is committed: its matches *are* the listing, and a plain
+    /// re-read would replace them.
+    fn reread_listing_if_due(&mut self) {
+        if self.listed_at.elapsed() < LISTING_REREAD
+            || self.state.filter_query.is_some()
+            || !self.state.filter_stack.is_empty()
+        {
+            return;
+        }
+        let plan = Plan::ReadDir { path: self.state.cwd.clone(), show_hidden: self.state.show_hidden };
+        self.spawn_plan(plan);
     }
 
     /// Whether a Suspended execution is pending (the loop runs it).
@@ -794,8 +821,16 @@ impl App {
             self.pending_suspend = Some(argv);
             return;
         }
+        if matches!(plan, Plan::ReadDir { .. }) {
+            self.listed_at = std::time::Instant::now();
+        }
         let generation = self.state.mode_generation();
-        let cwd = self.state.cwd.clone();
+        // A process cannot start in a virtual directory (`@/…`).
+        let cwd = if crate::vfs::is_virtual(&self.state.cwd) {
+            std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/"))
+        } else {
+            self.state.cwd.clone()
+        };
         self.tasks.spawn(plan, generation, cwd);
     }
 }
@@ -832,21 +867,19 @@ impl core::CommandLookup for CmdCtx<'_> {
             // Left out on request: Q and Ctrl-c are bound only in the file
             // panel's scope, so the list would promise them where they do nothing.
             .filter(|(name, _)| name != "Q" && name != "Ctrl-c")
-            .map(|(name, b)| {
-                let what = codec::intent_text(&b.intent);
-                let text = match &b.help {
-                    Some(label) => format!("{label} ({what})"),
-                    None => what,
-                };
-                (name, text)
-            })
+            .map(|(name, b)| (name, b.help.clone().unwrap_or_else(|| codec::intent_text(&b.intent))))
             .collect();
         // Special keys (named, or a modifier chord) first, then single keys,
-        // each alphabetically.
+        // each alphabetically — by the real key name, not its short label.
         rows.sort_by_key(|(name, _)| (name.chars().count() == 1, name.to_lowercase(), name.clone()));
-        let key_w = rows.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0);
+        let label = |name: &str| crate::ui::bottom::key_label(name).to_string();
+        let key_w = rows.iter().map(|(name, _)| crate::ui::text::width(&label(name))).max().unwrap_or(0);
         rows.into_iter()
-            .map(|(name, text)| core::Candidate::new(format!("{name:<key_w$}  {text}"), core::ExtensionValue::Nil))
+            .map(|(name, text)| {
+                let key = label(&name);
+                let pad = " ".repeat(key_w - crate::ui::text::width(&key));
+                core::Candidate::new(format!("{pad}{key}: {text}"), core::ExtensionValue::Nil)
+            })
             .collect()
     }
     fn resolver_options(&self, op: &str) -> Vec<(String, String)> {
@@ -875,6 +908,7 @@ impl core::CommandLookup for CmdCtx<'_> {
                 ArgEl::Ph(Slot::Opts) => core::CmdToken::Opts,
                 ArgEl::Ph(Slot::Src) => core::CmdToken::Src,
                 ArgEl::Ph(Slot::Paths) => core::CmdToken::Paths,
+                ArgEl::Ph(Slot::Names) => core::CmdToken::Names,
                 ArgEl::Ph(Slot::Dst) => core::CmdToken::Dst,
                 ArgEl::Ph(Slot::Path) => core::CmdToken::Path,
             })
@@ -1222,7 +1256,7 @@ mod tests {
             .into_iter()
             .map(|(_, label)| label)
             .collect();
-        let lead = ["cursor", "select", "edit", "find", "move", "delete", "shell", "quit", "help"];
+        let lead = ["cursor", "select", "edit", "find", "move", "delete", "shell", "quit", "Menu", "help"];
         let present: Vec<&str> = lead.iter().copied().filter(|l| labels.iter().any(|x| x == l)).collect();
         assert_eq!(&labels[..present.len()], present.as_slice(), "{labels:?}");
         let rest: Vec<String> = labels[present.len()..].iter().map(|l| l.to_lowercase()).collect();
@@ -1232,10 +1266,15 @@ mod tests {
         let Mode::Select(spec) = app.state.mode() else { panic!("? opens the key list") };
         assert_eq!(spec.id, "key-list");
         let rows: Vec<String> = app.state.select.as_ref().unwrap().results.iter().map(|c| c.label.clone()).collect();
-        assert!(rows.iter().any(|r| r.starts_with("w ") && r.contains("cursor-up")), "{rows:?}");
-        assert!(rows.iter().all(|r| !r.starts_with("Q ") && !r.starts_with("Ctrl-c ")), "{rows:?}");
-        let first_single = rows.iter().position(|r| r.chars().nth(1) == Some(' ')).unwrap();
-        assert!(rows[..first_single].iter().all(|r| r.chars().nth(1) != Some(' ')), "special keys lead: {rows:?}");
+        // `key: description`, the key right-aligned so the colons line up.
+        let keys: Vec<&str> = rows.iter().map(|r| r.split(": ").next().unwrap()).collect();
+        assert!(keys.iter().all(|k| k.len() == keys[0].len()), "{rows:?}");
+        let row_of = |k: &str| rows.iter().find(|r| r.trim_start().starts_with(&format!("{k}: "))).cloned();
+        assert_eq!(row_of("w").map(|r| r.trim_start().to_string()).as_deref(), Some("w: cursor"));
+        assert!(row_of("SPC").is_some() && row_of("DEL").is_some() && row_of("Space").is_none(), "{rows:?}");
+        assert!(row_of("Q").is_none() && row_of("Ctrl-c").is_none(), "{rows:?}");
+        let first_single = keys.iter().position(|k| k.trim_start().chars().count() == 1).unwrap();
+        assert!(keys[first_single..].iter().all(|k| k.trim_start().chars().count() == 1), "special keys lead: {rows:?}");
         // Held under the Kitty protocol, `s` arrives as repeats: they scroll
         // like presses and never fall through to the (absent) text input.
         let held = Key { kind: KeyKind::Repeat, ..Key::plain(KeyCode::Char('s')) };
@@ -1248,6 +1287,46 @@ mod tests {
         assert!(app.state.select.as_ref().unwrap().query.is_empty(), "nothing to type into");
         app.handle_key(Key::plain(KeyCode::Char('q')));
         assert!(matches!(app.state.mode(), Mode::File));
+    }
+
+    /// With CmdOp open, wasd choose the sources and jk drive the form from
+    /// either panel; q cancels it (never quits), Enter runs it, and Space
+    /// selects in the file panel but toggles an option in the form.
+    #[test]
+    fn cmdop_keys_split_between_the_file_side_and_the_form_from_either_panel() {
+        use crate::core::{PANEL_FILE, PANEL_FUNCTION};
+        let mut app = App::boot(temp_dir_with_files());
+        app.pump_one();
+        let key = |c: char| Key::plain(KeyCode::Char(c));
+        let open = |app: &App| app.state.function.form_owner.as_deref() == Some("cmdop");
+        for start in [PANEL_FUNCTION, PANEL_FILE] {
+            app.handle_key(key('c'));
+            assert!(open(&app));
+            app.state.focused_panel = start.into();
+            let cursor = app.state.cursor;
+            app.handle_key(key('s'));
+            assert_eq!((app.state.cursor, app.state.focused_panel.as_str()), (cursor + 1, PANEL_FILE), "from {start}");
+            app.handle_key(key(' '));
+            assert_eq!(app.state.selection.len(), 1, "Space selects in the file panel");
+            app.handle_key(key('j'));
+            assert_eq!(app.state.focused_panel, PANEL_FUNCTION, "from {start}");
+            app.handle_key(key(' '));
+            assert_eq!(app.state.selection.len(), 1, "Space toggles an option in the form");
+            app.handle_key(Key::plain(KeyCode::Esc));
+            app.state.selection.clear();
+            app.state.focused_panel = start.into();
+            app.handle_key(key('c'));
+            app.state.focused_panel = start.into();
+            app.handle_key(key('q'));
+            assert!(!open(&app) && !app.should_quit(), "q cancels, from {start}");
+        }
+        app.handle_key(key('c'));
+        app.state.focused_panel = PANEL_FILE.into();
+        app.handle_key(Key::plain(KeyCode::Enter));
+        assert!(!open(&app), "Enter runs the operation from the file panel");
+        // Copying beta.txt onto itself would overwrite it: the run waits on
+        // the Policy prompt with the panel already given back.
+        assert!(matches!(app.state.mode(), Mode::Policy(_)));
     }
 
     #[test]
@@ -1397,6 +1476,35 @@ mod tests {
 
         app.pump_one(); // the owner-addressed Plan::Search completes as a content Read
         assert_eq!(app.state.function.form_owner.as_deref(), Some("cmdop"), "still open after the search lands");
+    }
+
+    #[test]
+    fn the_file_panel_rereads_its_directory_every_second_but_not_under_a_filter() {
+        let dir = temp_dir_with_files();
+        let mut app = App::boot(dir.clone());
+        app.pump_one(); // initial ReadDir
+        app.dispatch_for_test(Intent::CursorDown);
+        let on = app.state.current_entry().unwrap().path.clone();
+        std::fs::write(dir.join("aaa-new.txt"), b"").unwrap();
+        app.tick();
+        assert!(!app.state.entries.iter().any(|e| e.name == "aaa-new.txt"), "not yet due");
+        app.listed_at -= LISTING_REREAD;
+        app.tick();
+        app.pump_one();
+        assert!(app.state.entries.iter().any(|e| e.name == "aaa-new.txt"), "the re-read picked it up");
+        assert_eq!(app.state.current_entry().unwrap().path, on, "the cursor stays on its entry");
+
+        app.state.filter_query = Some(String::new());
+        app.listed_at -= LISTING_REREAD;
+        let before = app.listed_at;
+        app.tick();
+        assert_eq!(app.listed_at, before, "a committed filter is not re-read away");
+    }
+
+    #[test]
+    fn the_bundled_keymaps_declare_no_collisions() {
+        let app = App::boot(temp_dir_with_files());
+        assert_eq!(app.keymap.warnings(), &[] as &[String]);
     }
 
     #[test]
