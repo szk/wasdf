@@ -96,8 +96,9 @@ impl App {
 
         // Spawn the resident Scheme session first (pillar #3). Wait briefly for
         // it to be ready: the steel engine loads its stdlib on the dedicated
-        // thread and signals readiness. If it is not ready in time, the user's
-        // settings take the fallback path so boot never freezes.
+        // thread and signals readiness. If it is not ready in time, boot goes
+        // on with custom.scm read as data, and config.scm is applied when the
+        // session becomes ready (`spawn_late_settings`) — boot never freezes.
         let scheme = crate::script::SchemeSession::spawn();
         // custom.scm is data as well as a store program: two of its values are
         // needed before anything else — how long to wait for the session, and
@@ -274,17 +275,26 @@ impl App {
         for p in problems.into_iter().chain(more) {
             crate::services::messages::log(p, true);
         }
-        // A custom.scm that did not load cleanly is never overwritten this
-        // session: the user's file is what they have to fix.
-        let custom_path = if custom_loaded { config_dir().map(|d| d.join("custom.scm")) } else { None };
-        if !custom_loaded {
-            crate::services::messages::log("custom.scm had errors; settings changed now are not saved this session", true);
+        // custom.scm is written only once the user's settings are in the
+        // store — now, or when a late session has loaded them.
+        let persist_to: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
+        let custom_file = if cfg!(test) { None } else { config_dir().map(|d| d.join("custom.scm")) };
+        if scheme_ready {
+            arm_persister(&persist_to, custom_file, custom_loaded);
+        } else {
+            spawn_late_settings(LateSettings {
+                scheme: scheme.clone(),
+                settings: settings.clone(),
+                options: store.clone(),
+                preludes: preludes.clone(),
+                config: config_text.clone(),
+                custom: custom_text.clone(),
+                persist_to: persist_to.clone(),
+                custom_file,
+                tx: tx.clone(),
+            });
         }
-        let persister = crate::services::persister::Persister::spawn(
-            settings.clone(),
-            if cfg!(test) { None } else { custom_path },
-            custom_text.clone(),
-        );
+        let persister = crate::services::persister::Persister::spawn(settings.clone(), persist_to, custom_text.clone());
         // An old-format config.scm has just been loaded through the bridge;
         // migrate it once, so the next start reads a program and a custom.scm.
         if !cfg!(test)
@@ -1039,8 +1049,8 @@ fn read_or_create_config(options: &OptionStore) -> Option<String> {
 /// projections: declare every option, evaluate config.scm into the `config`
 /// layer (an old-format file through the bridge: its own forms → `config`, its
 /// managed block → `custom`), then custom.scm into `custom`. Without the
-/// session, config.scm is skipped and custom.scm's literal calls apply
-/// directly.
+/// session, custom.scm's literal calls apply directly; config.scm waits for
+/// the session (`spawn_late_settings`).
 fn load_user_settings(
     settings: &crate::script::store::Store,
     ready: bool,
@@ -1050,7 +1060,40 @@ fn load_user_settings(
     custom_text: Option<&str>,
     user: &mut crate::script::projection::UserLayer,
 ) -> bool {
-    use crate::script::store::{changes_from_literal_program, Layer};
+    let log = |m: String| crate::services::messages::log(m, true);
+    let (changes, custom_ok) = if ready {
+        session_changes(settings, options, preludes, config_text, custom_text)
+    } else {
+        if config_text.is_some() {
+            log("scheme session not ready: config.scm applies once it is".into());
+        }
+        match custom_text.map(crate::script::store::changes_from_literal_program) {
+            Some(Ok(c)) => (c, true),
+            Some(Err(e)) => {
+                log(e);
+                (Vec::new(), false)
+            }
+            None => (Vec::new(), true),
+        }
+    };
+    for p in crate::script::projection::apply_options(&changes, options) {
+        log(p);
+    }
+    user.absorb(&changes);
+    custom_ok
+}
+
+/// Load the user's settings into a ready session — options declared, the
+/// extension preludes, `config.scm`, then `custom.scm` — returning the change
+/// set and whether `custom.scm` ran cleanly. Errors go to `@/messages`.
+fn session_changes(
+    settings: &crate::script::store::Store,
+    options: &OptionStore,
+    preludes: &[(String, String)],
+    config_text: Option<&str>,
+    custom_text: Option<&str>,
+) -> (Vec<crate::script::store::Change>, bool) {
+    use crate::script::store::Layer;
     use crate::script::user_config;
     let log = |m: String| crate::services::messages::log(m, true);
     let mut changes = Vec::new();
@@ -1064,49 +1107,83 @@ fn load_user_settings(
         }
         clean
     };
-    let mut custom_ok = true;
-    if ready {
-        let defs: Vec<OptionDef> = options.keys().iter().filter_map(|k| options.def(k).cloned()).collect();
-        if let Err(e) = settings.declare_options(&defs) {
-            log(format!("settings store: declaring options failed ({e})"));
-        }
-        let mut taken: std::collections::HashSet<String> =
-            crate::script::store::CORE_VOCABULARY.iter().map(|s| s.to_string()).collect();
-        for (owner, src) in preludes {
-            for p in settings.load_prelude(owner, src, &mut taken) {
-                log(p);
-            }
-        }
-        if let Some(text) = config_text {
-            if user_config::is_legacy(text) {
-                let p = user_config::legacy_programs(text, options);
-                run(Layer::Config, &p.config, "config.scm");
-                run(Layer::Custom, &p.custom, "config.scm (managed block)");
-            } else {
-                run(Layer::Config, text, "config.scm");
-            }
-        }
-        if let Some(text) = custom_text {
-            custom_ok = run(Layer::Custom, text, "custom.scm");
-        }
-    } else {
-        if config_text.is_some() {
-            log("scheme session not ready: config.scm skipped".into());
-        }
-        match custom_text.map(changes_from_literal_program) {
-            Some(Ok(c)) => changes.extend(c),
-            Some(Err(e)) => {
-                custom_ok = false;
-                log(e);
-            }
-            None => {}
+    let defs: Vec<OptionDef> = options.keys().iter().filter_map(|k| options.def(k).cloned()).collect();
+    if let Err(e) = settings.declare_options(&defs) {
+        log(format!("settings store: declaring options failed ({e})"));
+    }
+    let mut taken: std::collections::HashSet<String> =
+        crate::script::store::CORE_VOCABULARY.iter().map(|s| s.to_string()).collect();
+    for (owner, src) in preludes {
+        for p in settings.load_prelude(owner, src, &mut taken) {
+            log(p);
         }
     }
-    for p in crate::script::projection::apply_options(&changes, options) {
-        log(p);
+    if let Some(text) = config_text {
+        if user_config::is_legacy(text) {
+            let p = user_config::legacy_programs(text, options);
+            run(Layer::Config, &p.config, "config.scm");
+            run(Layer::Custom, &p.custom, "config.scm (managed block)");
+        } else {
+            run(Layer::Config, text, "config.scm");
+        }
     }
-    user.absorb(&changes);
-    custom_ok
+    let custom_ok = custom_text.is_none_or(|text| run(Layer::Custom, text, "custom.scm"));
+    (changes, custom_ok)
+}
+
+/// Let the Persister write `custom.scm` — unless it did not load cleanly: the
+/// user's file is then what they have to fix, never overwritten this session.
+fn arm_persister(to: &std::sync::OnceLock<std::path::PathBuf>, file: Option<std::path::PathBuf>, custom_loaded: bool) {
+    if !custom_loaded {
+        crate::services::messages::log("custom.scm had errors; settings changed now are not saved this session", true);
+    } else if let Some(file) = file {
+        let _ = to.set(file);
+    }
+}
+
+/// What a session that missed the boot wait needs to load the user's settings.
+struct LateSettings {
+    scheme: Arc<crate::script::SchemeSession>,
+    settings: Arc<crate::script::store::Store>,
+    options: Arc<OptionStore>,
+    preludes: Vec<(String, String)>,
+    config: Option<String>,
+    custom: Option<String>,
+    persist_to: Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    custom_file: Option<std::path::PathBuf>,
+    tx: std::sync::mpsc::Sender<AppEvent>,
+}
+
+/// Wait for the session however long it takes, load the user's settings into
+/// it, and hand the change set to the loop as a store evaluation's result —
+/// the kernel projects it like any other (`apply_settings_changes`).
+fn spawn_late_settings(late: LateSettings) {
+    let spawned = std::thread::Builder::new().name("wasdf-late-settings".into()).spawn(move || {
+        while !late.scheme.wait_ready(Duration::from_secs(60)) {}
+        let (changes, custom_ok) = session_changes(
+            &late.settings,
+            &late.options,
+            &late.preludes,
+            late.config.as_deref(),
+            late.custom.as_deref(),
+        );
+        arm_persister(&late.persist_to, late.custom_file, custom_ok);
+        crate::services::messages::log("scheme session ready: config.scm applied", false);
+        let _ = late.tx.send(AppEvent::Async(core::AsyncResult {
+            request_id: 0,
+            purpose: Purpose::Scheme,
+            mode_generation: 0,
+            status: AsyncStatus::Ok,
+            payload: Payload::Scheme {
+                owner: None,
+                value: Ok(String::new()),
+                changes: crate::script::store::print_changes(&changes),
+            },
+        }));
+    });
+    if let Err(e) = spawned {
+        crate::services::messages::log(format!("config.scm not applied: {e}"), true);
+    }
 }
 
 #[cfg(test)]
@@ -1564,6 +1641,46 @@ mod tests {
         load_user_settings(&settings, false, &options, &[], Some("(opt-set! 'border-style \"ascii\")"), Some(custom), &mut user);
         assert_eq!(options.get_str("border-style"), "double", "config.scm is skipped, custom.scm applies");
         assert_eq!(user.bindings().0.len(), 1);
+    }
+
+    /// A session that missed the boot wait still gets config.scm: the late
+    /// loader hands its change set to the loop, which projects it, and only
+    /// then may custom.scm be written.
+    #[test]
+    fn a_late_session_applies_config_scm_when_it_is_ready() {
+        let dir = temp_dir_with_files();
+        let mut app = App::boot(dir.clone());
+        app.pump_one(); // initial ReadDir
+        let persist_to: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
+        spawn_late_settings(LateSettings {
+            scheme: crate::script::SchemeSession::spawn(),
+            settings: app.settings.clone(),
+            options: app.store.clone(),
+            preludes: Vec::new(),
+            config: Some("(opt-set! 'border-style \"double\")\n(bind! 'file 'file \"z\" 'cursor-bottom)".into()),
+            custom: Some("(opt-set! 'content-auto-update #f)".into()),
+            persist_to: persist_to.clone(),
+            custom_file: Some(dir.join("custom.scm")),
+            tx: app.tx.clone(),
+        });
+        app.pump_one();
+        assert_eq!(app.store.get_str("border-style"), "double");
+        assert!(!app.store.get_bool("content-auto-update"));
+        let z = crate::core::Key::plain(crate::core::KeyCode::Char('z'));
+        let panel = app.ui.focused_panel_id();
+        assert_eq!(app.keymap.resolve(&app.conditions, &app.state, &panel, &z), Some(Intent::CursorBottom));
+        assert_eq!(persist_to.get(), Some(&dir.join("custom.scm")));
+    }
+
+    #[test]
+    fn print_changes_round_trips_through_parse_changes() {
+        use crate::script::sexpr::Datum;
+        use crate::script::store::{parse_changes, print_changes, Change, Section};
+        let changes = vec![
+            Change { section: Section::Option, id: Datum::Str("a\"b".into()), value: Some(Datum::Int(3)) },
+            Change { section: Section::Binding, id: Datum::List(vec![Datum::Sym("file".into()), Datum::Bool(false)]), value: None },
+        ];
+        assert_eq!(parse_changes(&print_changes(&changes)).unwrap(), changes);
     }
 
     #[test]

@@ -46,6 +46,16 @@ pub enum Section {
 }
 
 impl Section {
+    fn name(self) -> &'static str {
+        match self {
+            Section::Option => "option",
+            Section::Binding => "binding",
+            Section::Command => "command",
+            Section::Order => "order",
+            Section::Layout => "layout",
+        }
+    }
+
     fn parse(s: &str) -> Option<Section> {
         Some(match s {
             "option" => Section::Option,
@@ -330,6 +340,23 @@ pub fn parse_changes(printed: &str) -> Result<Vec<Change>, String> {
             })
         })
         .collect()
+}
+
+/// Print a change set in the form [`parse_changes`] reads — how a change set
+/// computed off the main thread crosses into `Payload::Scheme`.
+pub fn print_changes(changes: &[Change]) -> String {
+    let items = changes
+        .iter()
+        .map(|c| {
+            let mut v = vec![Datum::Str(c.section.name().into()), c.id.clone()];
+            match &c.value {
+                Some(value) => v.extend([Datum::Bool(true), value.clone()]),
+                None => v.push(Datum::Bool(false)),
+            }
+            Datum::List(v)
+        })
+        .collect();
+    sexpr::render(&Datum::List(items))
 }
 
 /// Split a store program into its top-level forms, each with the 1-based line

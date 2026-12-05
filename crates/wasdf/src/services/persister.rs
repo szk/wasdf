@@ -5,7 +5,7 @@
 //! (`store-dump-custom`), so the file is written only when it would differ.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -19,11 +19,13 @@ pub struct Persister {
 }
 
 impl Persister {
-    /// Start the writer. With `path` `None` nothing is ever written — tests, or
-    /// a `custom.scm` that failed to load this session (overwriting it would
-    /// lose what the user has to fix). `written` is the file's current text,
-    /// so an unchanged dump is not rewritten.
-    pub fn spawn(store: Arc<Store>, path: Option<PathBuf>, written: Option<String>) -> Self {
+    /// Start the writer. Nothing is written until `path` is set — never in
+    /// tests, nor when `custom.scm` failed to load this session (overwriting
+    /// it would lose what the user has to fix), nor before the user's
+    /// settings are in the store (a dump then would drop the file's entries).
+    /// `written` is the file's current text, so an unchanged dump is not
+    /// rewritten.
+    pub fn spawn(store: Arc<Store>, path: Arc<OnceLock<PathBuf>>, written: Option<String>) -> Self {
         let (wake, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("wasdf-persister".into())
@@ -38,10 +40,10 @@ impl Persister {
     }
 }
 
-fn run(rx: Receiver<()>, store: &Store, path: Option<PathBuf>, mut written: Option<String>) {
+fn run(rx: Receiver<()>, store: &Store, path: Arc<OnceLock<PathBuf>>, mut written: Option<String>) {
     while rx.recv().is_ok() {
         while rx.recv_timeout(QUIET).is_ok() {}
-        let Some(path) = &path else { continue };
+        let Some(path) = path.get() else { continue };
         match store.dump_custom() {
             Ok(text) if written.as_deref() == Some(text.as_str()) => {}
             Ok(text) => match write_atomically(path, &text) {
@@ -84,7 +86,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("custom.scm");
         let _ = std::fs::remove_file(&path);
-        let p = Persister::spawn(store.clone(), Some(path.clone()), None);
+        let p = Persister::spawn(store.clone(), Arc::new(OnceLock::from(path.clone())), None);
         for n in 1..=5 {
             store.eval(Layer::Custom, &format!("(opt-set! 'n {n})"));
             p.wake();
