@@ -90,7 +90,7 @@
         ("c" (ext "cmdop" "start-copy") "copy")
         ("m" (ext "cmdop" "start-move") "move")
         ("R" (ext "cmdop" "start-rename") "rename")
-        ("M" (ext "cmdop" "start-create") "create")))
+        ("M" (ext "cmdop" "start-make") "make")))
 ;; While the builder is open (cmdop-active) its keys work from either panel,
     ;; so they are bound in both scopes (a panel-specific binding beats a #f
     ;; one). wasd / W / S / f stay on the file side — they choose the sources —

@@ -418,7 +418,7 @@ impl CmdOp {
     /// Open the mkdir/touch builder (M): no sources, no browser — every line
     /// is created directly in `state.cwd`. The multi-line buffer lives in the
     /// generic `FunctionInput`.
-    fn start_create(&self, state: &AppState) -> Vec<Intent> {
+    fn start_make(&self, state: &AppState) -> Vec<Intent> {
         let spec = Spec { op: "create".into(), title: "Create".into(), dest: Dest::Dir, fixed: None, dir: None };
         let mut form = Form::new(spec, Vec::new(), Vec::new(), state.cwd.clone(), String::new());
         form.create = true;
@@ -851,7 +851,7 @@ impl Extension for CmdOp {
                 Some((spec, name)) => self.start(spec, name, state),
                 None => vec![Intent::Notify("cmdop: start needs op, title and dest".into())],
             },
-            "start-create" => self.start_create(state),
+            "start-make" => self.start_make(state),
             // The function-panel keys pull focus to the form they act on
             // (the file-side keys pull it back through Focus Follows the Action).
             "down" | "up" => {
